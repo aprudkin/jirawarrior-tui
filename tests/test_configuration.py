@@ -15,6 +15,28 @@ from jira_overview.core import Issue, Jira, OverviewError
 
 
 class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_xdg_roots_and_explicit_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value in (None, "", "relative", str(root / "xdg")):
+                absolute = value == str(root / "xdg")
+                config = (root / "xdg" if absolute else root / ".config") / "jira-overview/config.toml"
+                state = (root / "xdg" if absolute else root / ".local/state") / "jira-overview"
+                for flags, selected in (([], config), (["--config", "explicit.toml"], Path("explicit.toml"))):
+                    with self.subTest(value=value, flags=flags), \
+                            patch.dict(os.environ, {"HOME": directory, "TEST_PAT": "synthetic"}, clear=True), \
+                            patch.object(sys, "argv", ["jw", *flags]), \
+                            patch.object(Path, "read_text", autospec=True, return_value=(
+                                'url="https://jira.invalid"\ntoken_env="TEST_PAT"')) as read_config, \
+                            patch("jira_overview.__main__.Jira") as client, \
+                            patch("jira_overview.__main__.Overview") as overview, \
+                            patch("jira_overview.__main__.run_overview"):
+                        if value is not None:
+                            os.environ.update(XDG_CONFIG_HOME=value, XDG_STATE_HOME=value)
+                        self.assertEqual(main(), 0)
+                        read_config.assert_called_once_with(selected)
+                        overview.assert_called_once_with(client.return_value, state, 3600)
+
     async def test_default_refresh_interval_is_one_hour(self):
         await self.assert_interval(None, 3600)
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import fcntl
 import hashlib
 import json
@@ -13,6 +12,7 @@ import re
 import tempfile
 import time
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -23,6 +23,11 @@ import httpx
 
 class OverviewError(Exception):
     """Safe to display: never contains an HTTP body, URL, token or raw exception."""
+
+
+class AccountChanged(OverviewError):
+    def __init__(self):
+        super().__init__("Учётная запись изменилась; перезапустите приложение для нового профиля.")
 
 
 class ProfileBusy(OverviewError):
@@ -43,10 +48,11 @@ def plain(value: str) -> str:
     return "".join(c if not unicodedata.category(c).startswith("C") else " " for c in value)
 
 
-def identity(user: dict) -> str:
-    for field in ("accountId", "key", "name"):
-        if isinstance(user.get(field), str) and user[field]:
-            return field + ":" + user[field]
+def identity(user: object) -> str:
+    if isinstance(user, dict):
+        for field in ("accountId", "key", "name"):
+            if isinstance(user.get(field), str) and user[field]:
+                return field + ":" + user[field]
     raise OverviewError("Неполная идентичность пользователя Jira.")
 
 
@@ -216,11 +222,12 @@ class Jira:
             except (KeyError, TypeError, ValueError):
                 raise OverviewError("Неполная или изменившаяся пагинация Jira; повторите обновление.") from None
 
-    async def snapshot(self) -> Snapshot:
+    async def snapshot(self, *, on_identity: Callable[[str], None] | None = None) -> Snapshot:
+        """Load a full snapshot; a session can claim its profile as soon as /myself returns."""
         # A finite full-cycle timeout in addition to per-request deadlines.
         try:
             async with asyncio.timeout(120):
-                return await self._snapshot()
+                return await self._snapshot(on_identity)
         except TimeoutError:
             raise OverviewError("Истекло время полной загрузки; последний обзор сохранён.") from None
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -240,9 +247,11 @@ class Jira:
             detected.append(matches[0])
         return detected[0], detected[1], detected[2]
 
-    async def _snapshot(self) -> Snapshot:
+    async def _snapshot(self, on_identity: Callable[[str], None] | None) -> Snapshot:
         me = await self.get("/rest/api/2/myself")
         user_id = identity(me)
+        if on_identity is not None:
+            on_identity(user_id)
         sprint_field, epic_name_field, epic_link_field = await self._software_fields()
         context_fields = "summary,status,parent,updated," + epic_name_field + "," + epic_link_field
         raw = await self.pages("/rest/api/2/search", "issues", {
@@ -430,8 +439,8 @@ class Jira:
             raise OverviewError("Jira вернула неполные сведения о целевом спринте.")
         return state, plain(name)
 
-    async def add_to_sprint(self, shown: Issue, target: Sprint) -> bool:
-        """Add one shown ordinary issue to an active sprint and verify by readback."""
+    async def add_to_sprint(self, shown: Issue, target: Sprint, expected_user: str) -> bool:
+        """Verify eligibility and the acting account before the only POST, then read back membership."""
         if (not re.fullmatch(r"[0-9]+", shown.id)
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+", shown.key)
                 or not re.fullmatch(r"[0-9]+", target.id)
@@ -452,6 +461,8 @@ class Jira:
         for sprint_id, membership_state in memberships:
             if membership_state in ("active", "future"):
                 raise OverviewError("Задача уже находится в другом активном или будущем спринте.")
+        if identity(await self.get("/rest/api/2/myself")) != expected_user:
+            raise AccountChanged()
         try:
             if time.monotonic() < self.retry_at:
                 raise RateLimited(self.retry_at - time.monotonic())
@@ -560,12 +571,16 @@ class State:
         self.data = data
 
     def ingest(self, snapshot: Snapshot):
-        data = copy.deepcopy(self.data)
+        baseline = self.data["baseline"]
+        records = self.data["issues"]
+        updated = records
         for issue in snapshot.issues:
-            if issue.tracked and issue.id not in data["issues"]:
-                data["issues"][issue.id] = {"new": data["baseline"], "seen": sorted(issue.comments)}
-        data["baseline"] = True
-        self.save(data)
+            if issue.tracked and issue.id not in updated:
+                if updated is records:
+                    updated = records.copy()
+                updated[issue.id] = {"new": baseline, "seen": sorted(issue.comments)}
+        if not baseline or updated is not records:
+            self.save({**self.data, "baseline": True, "issues": updated})
 
     def markers(self, issue: Issue) -> tuple[bool, int]:
         if not issue.tracked:
@@ -573,11 +588,17 @@ class State:
         record = self.data["issues"][issue.id]
         return record["new"], len(issue.foreign_comments - set(record["seen"]))
 
-    def acknowledge(self, shown: Issue):
+    def acknowledge(self, shown: Issue) -> bool:
         if not shown.tracked:
-            return
-        data = copy.deepcopy(self.data)
-        record = data["issues"][shown.id]
-        record["new"] = False
-        record["seen"] = sorted(set(record["seen"]) | shown.comments)
-        self.save(data)
+            return False
+        records = self.data["issues"]
+        record = records[shown.id]
+        seen = record["seen"]
+        if shown.comments.issubset(seen):
+            if not record["new"]:
+                return False
+        else:
+            seen = sorted(shown.comments.union(seen))
+        acknowledged = {**record, "new": False, "seen": seen}
+        self.save({**self.data, "issues": {**records, shown.id: acknowledged}})
+        return True

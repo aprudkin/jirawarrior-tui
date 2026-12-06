@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ import httpx
 
 from jira_overview.core import Jira
 from jira_overview.session import ReviewSession
-from support.jira import Server, TOKEN
+from support.jira import Server, TOKEN, comment, issue
 
 
 class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
@@ -139,6 +140,28 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         session.refresh()
         await self.wait_until(lambda: not session.view.refreshing)
         self.assertEqual(session.view.next_refresh_at, scheduled)
+        self.assertEqual(len(self.server.requests), requests)
+
+    async def test_unrepresentable_retry_date_finishes_refresh_without_shortening_delay(self):
+        session = self.make_session()
+        self.addAsyncCleanup(session.aclose)
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        before = session.view.snapshot
+        self.server.status = 429
+        delay = 10**18
+        self.server.retry_after = str(delay)
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        self.assertIn("429", session.view.refresh_error or "")
+        self.assertRegex(session.view.next_refresh_at or "", r"через \d+ с$")
+        self.assertGreaterEqual(session._jira.retry_at, delay)
+        self.assertIs(session.view.snapshot, before)
+        requests = len(self.server.requests)
+        session.set_interval(5)
+        session.refresh()
+        self.assertTrue(session.view.refreshing)
+        await self.wait_until(lambda: not session.view.refreshing)
         self.assertEqual(len(self.server.requests), requests)
 
     async def test_invalid_url_during_background_refresh_is_reported_and_recovers(self):
@@ -375,6 +398,40 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(list(Path(self.temp.name).glob("*.json")))
         await session.aclose()
 
+    async def test_empty_first_snapshot_persists_baseline_for_next_session(self):
+        self.server.issues.clear()
+        first = self.make_session()
+        self.addAsyncCleanup(first.aclose)
+        await first.start()
+        await self.wait_until(lambda: not first.view.refreshing)
+        self.assertIsNotNone(first.view.snapshot)
+        await first.aclose()
+        self.server.issues.append(issue(1))
+        second = self.make_session()
+        self.addAsyncCleanup(second.aclose)
+        await second.start()
+        await self.wait_until(lambda: not second.view.refreshing)
+        self.assertTrue(second.view.items[0].new)
+
+    async def test_known_issue_refresh_and_unchanged_ack_do_not_need_a_writable_disk(self):
+        session = self.make_session()
+        self.addAsyncCleanup(session.aclose)
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        shown = session.view.items[0].issue
+        self.server.issues[0]["fields"]["summary"] = "Updated synthetic summary"
+        self.server.issues[0]["comments"].append(comment(99))
+        with patch("jira_overview.core.os.replace", side_effect=OSError("synthetic disk failure")):
+            session.refresh()
+            await self.wait_until(lambda: not session.view.refreshing)
+            self.assertIsNone(session.view.refresh_error)
+            self.assertEqual(session.view.items[0].issue.summary, "Updated synthetic summary")
+            session.open(shown)
+            await self.wait_until(lambda: not session.view.opening)
+        self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-1"])
+        self.assertIsNone(session.view.open_notice)
+        self.assertEqual(session.view.items[0].unread_comments, 1)
+
     async def test_ingest_write_failure_after_baseline_preserves_view_and_disk(self):
         session = self.make_session()
         await session.start()
@@ -382,9 +439,7 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         previous_view = session.view
         state_path = next(Path(self.temp.name).glob("*.json"))
         previous_state = state_path.read_bytes()
-        self.server.issues[0]["comments"].append({
-            "id": "99", "author": {"key": "other"}, "created": "2026-01-01T12:00:00Z", "body": "synthetic"})
-        from unittest.mock import patch
+        self.server.issues.append(issue(4))
         with patch("jira_overview.core.os.replace", side_effect=OSError("synthetic disk failure")):
             session.refresh()
             await self.wait_until(lambda: not session.view.refreshing)
@@ -394,6 +449,11 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state_path.read_bytes(), previous_state)
         assert session.view.refresh_error is not None
         self.assertIn("НЕ сохранены", session.view.refresh_error)
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        self.assertIsNone(session.view.refresh_error)
+        self.assertTrue(next(item.new for item in session.view.items if item.issue.id == "4"))
+        self.assertTrue(json.loads(state_path.read_bytes())["issues"]["4"]["new"])
         await session.aclose()
 
     async def test_acknowledge_write_failure_preserves_disk_and_markers(self):
@@ -571,7 +631,7 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         replacement = State(Path(self.temp.name), self.server.url, session.view.user_id)
         replacement.close()
 
-    async def test_account_change_profile_lock_and_corrupt_state_are_rejected(self):
+    async def test_profile_lock_precedes_search_and_corrupt_state_is_rejected(self):
         first = self.make_session()
         await first.start()
         await self.wait_until(lambda: first.view.snapshot is not None)
@@ -586,17 +646,18 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await independent.aclose()
             await asyncio.to_thread(other_instance.close)
+        self.server.requests.clear()
         occupied = self.make_session()
         await occupied.start()
         await self.wait_until(lambda: occupied.view.refresh_error is not None)
         assert occupied.view.refresh_error is not None
         self.assertIn("Другой экземпляр", occupied.view.refresh_error)
+        occupied.refresh()
+        await self.wait_until(lambda: not occupied.view.refreshing)
+        self.assertTrue(occupied.view.profile_busy)
+        self.assertEqual([(method, path) for method, path, *_ in self.server.requests],
+                         [("GET", "/rest/api/2/myself")] * 2)
         await occupied.aclose()
-        self.server.user = "different"
-        first.refresh()
-        await self.wait_until(lambda: not first.view.refreshing)
-        assert first.view.refresh_error is not None
-        self.assertIn("Учётная запись изменилась", first.view.refresh_error)
         state_path = first_state_file
         state_path.write_text("synthetic corruption")
         await first.aclose()
@@ -608,6 +669,42 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("повреждено", corrupted.view.refresh_error)
         self.assertEqual(state_path.read_text(), "synthetic corruption")
         await corrupted.aclose()
+
+    async def test_account_change_blocks_sprint_write_until_original_identity_is_confirmed(self):
+        session = self.make_session()
+        self.addAsyncCleanup(session.aclose)
+        self.server.sprint_post_status = 204
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        accepted = session.view.snapshot
+        shown = next(item.issue for item in session.view.items if item.issue.id == "2")
+        self.server.user = "different"
+        self.server.fail_path = "/rest/api/2/search"  # A foreign snapshot cannot even finish.
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        self.assertIn("Учётная запись изменилась", session.view.refresh_error or "")
+        self.assertIs(session.view.snapshot, accepted)
+        session.add_to_sprint(shown)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertFalse(any(method == "POST" for method, *_ in self.server.requests))
+
+        self.server.user = "me"
+        self.server.fail_path = "/rest/api/2/myself"
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        self.assertIn("403", session.view.refresh_error or "")
+        session.add_to_sprint(shown)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertFalse(any(method == "POST" for method, *_ in self.server.requests))
+
+        self.server.fail_path = None
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        session.add_to_sprint(shown)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertEqual([payload for method, _, payload, _ in self.server.requests if method == "POST"],
+                         [{"issues": ["2"]}])
+        self.assertIn("подтверждено", session.view.sprint_notice or "")
 
     async def test_close_during_initial_load_cancels_without_creating_state(self):
         session = self.make_session()

@@ -1,11 +1,13 @@
 """Own the overview's tables, ordering, selection, and presentation geometry."""
 from __future__ import annotations
 
+from rich.style import Style
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.coordinate import Coordinate
+from textual.geometry import Region
 from textual.message import Message
 from textual.widgets import DataTable, Input, Static
 
@@ -42,16 +44,31 @@ class IssueTable(DataTable):
         super().__init__(cursor_type="row", zebra_stripes=True,
                          cursor_foreground_priority="renderable", **kwargs)
         self.shown: dict[str, Issue] = {}
+        self.paint_version = 0
+        self._pressed_target: tuple[int, str] | None = None
+
+    def _get_row_style(self, row_index: int, base_style: Style) -> Style:
+        style = super()._get_row_style(row_index, base_style)
+        if row_index < 0:  # Header
+            return style
+        # Textual hit-tests MouseDown and Click separately, including cell padding.
+        return style + Style.from_meta({"issue_target": (self.paint_version, self._key_at(row_index))})
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pressed_target = event.style.meta.get("issue_target") if event.button == 1 else None
 
     async def _on_click(self, event: events.Click) -> None:
         # Selection is not activation: only Ctrl+left-click opens an issue.
         event.stop()
         event.prevent_default()
         meta = event.style.meta
-        if event.button != 1 or "row" not in meta or "column" not in meta:
+        pressed, self._pressed_target = self._pressed_target, None
+        if (event.button != 1 or pressed is None or pressed != meta.get("issue_target")
+                or "row" not in meta or "column" not in meta):
             return
         coordinate = Coordinate(meta["row"], meta["column"])
-        if not self.is_valid_coordinate(coordinate):
+        if (pressed[0] != self.paint_version or not self.is_valid_coordinate(coordinate)
+                or pressed[1] != self._key_at(coordinate.row)):
             return
         self.move_cursor(row=coordinate.row, column=coordinate.column)
         if event.ctrl:
@@ -68,48 +85,34 @@ class IssueTable(DataTable):
         assert key is not None  # Presentation rows always have an explicit issue ID.
         return key
 
-    def _issue_rows(self) -> list[int]:
-        return [row for row in range(self.row_count) if self._key_at(row) in self.shown]
+    def _get_row_region(self, row_index: int) -> Region:
+        # DataTable sums all preceding row heights to refresh / scroll the cursor.
+        # Every overview row is one line, so its vertical offset is already known.
+        if not self.is_valid_row_index(row_index):
+            return Region()
+        return Region(0, self.header_height + row_index, self.virtual_size.width, 1)
 
-    def _move_issue_cursor(self, direction: int, *, page: bool = False, edge: bool = False):
-        rows = self._issue_rows()
-        if not rows:
-            return
-        if edge:
-            target = rows[0] if direction < 0 else rows[-1]
-        else:
-            current = self.cursor_row
-            if current in rows:
-                index = rows.index(current) + direction
-            else:
-                candidates = [index for index, row in enumerate(rows)
-                              if row < current] if direction < 0 else [
-                                  index for index, row in enumerate(rows) if row > current]
-                if not candidates:
-                    return
-                index = candidates[-1] if direction < 0 else candidates[0]
-            if page:
-                index += direction * max(0, self.size.height - 3)
-            target = rows[min(max(index, 0), len(rows) - 1)]
-        self.move_cursor(row=target)
+    def _move_issue_cursor(self, row: int) -> None:
+        if self.row_count:
+            self.move_cursor(row=row)  # DataTable clamps to the first / last row.
 
     def action_cursor_up(self):
-        self._move_issue_cursor(-1)
+        self._move_issue_cursor(self.cursor_row - 1)
 
     def action_cursor_down(self):
-        self._move_issue_cursor(1)
+        self._move_issue_cursor(self.cursor_row + 1)
 
     def action_page_up(self):
-        self._move_issue_cursor(-1, page=True)
+        self._move_issue_cursor(self.cursor_row - max(1, self.size.height - 2))
 
     def action_page_down(self):
-        self._move_issue_cursor(1, page=True)
+        self._move_issue_cursor(self.cursor_row + max(1, self.size.height - 2))
 
     def action_scroll_top(self):
-        self._move_issue_cursor(-1, edge=True)
+        self._move_issue_cursor(0)
 
     def action_scroll_bottom(self):
-        self._move_issue_cursor(1, edge=True)
+        self._move_issue_cursor(self.row_count - 1)
 
 
 class SummaryFilterInput(Input):
@@ -283,10 +286,8 @@ class OverviewPresentation(Vertical):
 
     @staticmethod
     def _move_to(table: IssueTable, key: str) -> None:
-        for row in range(table.row_count):
-            if table._key_at(row) == key:
-                table.move_cursor(row=row)
-                return
+        if key in table.shown:
+            table.move_cursor(row=table.get_row_index(key))
 
     def on_mount(self) -> None:
         for table in self.query(IssueTable):
@@ -322,11 +323,12 @@ class OverviewPresentation(Vertical):
         if selected is None:
             selected = self._selected_key()
         plan = build_plan(self._items, epic_mode=self.epic_mode, query=self._filter_query)
+        for table in self.query(IssueTable):
+            table.paint_version += 1  # Invalidate queued clicks, even on a now-hidden table.
         for planned in plan.tables:
             table = self.query_one("#" + planned.area, IssueTable)
             old_row = table.cursor_row
             old_key = table._key_at(old_row) if table.row_count else None
-            old_issue_index = sum(table._key_at(row) in table.shown for row in range(old_row))
             table.clear(columns=True)
             for label, width in zip(_COLUMN_LABELS, plan.column_widths, strict=True):
                 table.add_column(label, width=width)
@@ -334,12 +336,11 @@ class OverviewPresentation(Vertical):
             self.query_one(f"#{planned.area}-heading", Static).update(planned.heading)
             for issue, cells in planned.rows:
                 table.add_row(*cells, key=issue.id)
-            row_by_key = {issue.id: row for row, (issue, _) in enumerate(planned.rows)}
-            target = selected if selected in row_by_key else old_key
-            if target in row_by_key:
-                table.move_cursor(row=row_by_key[target])
+            target = selected if selected in table.shown else old_key
+            if target is not None and target in table.shown:
+                table.move_cursor(row=table.get_row_index(target))
             else:
-                table.move_cursor(row=min(old_issue_index, max(0, table.row_count - 1)))
+                table._move_issue_cursor(old_row)
         focus_target = self._preferred_table(selected, self.app.focused)
         if not self._suspended and focus_target is not None:
             focus_target.focus()

@@ -32,24 +32,48 @@ def run(args, *, env=None, cwd=None, check=True):
     return result
 
 
-def origin(tool_dir):
-    envs = (tool_dir / PACKAGE,)
-    for env_dir in envs:
-        for metadata in env_dir.glob(
-            "lib/python*/site-packages/*.dist-info/direct_url.json"
-        ):
-            try:
-                data = json.loads(metadata.read_text())
-                vcs = data.get("vcs_info", {})
-                if (
-                    data.get("url") == REPOSITORY
-                    and vcs.get("vcs") == "git"
-                    and SHA.fullmatch(vcs.get("commit_id", ""))
-                ):
-                    return vcs["commit_id"]
-            except (OSError, ValueError):
-                continue
+def origin(env_dir):
+    distributions = env_dir.glob("lib/python*/site-packages/jirawarrior_tui-*.dist-info")
+    distribution = next(distributions, None)
+    if distribution is None or next(distributions, None) is not None:
+        return None  # Do not choose arbitrarily between Python trees or installs.
+    try:
+        data = json.loads((distribution / "direct_url.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("url") == REPOSITORY:
+        vcs = data.get("vcs_info")
+        if isinstance(vcs, dict) and vcs.get("vcs") == "git":
+            commit = vcs.get("commit_id")
+            if isinstance(commit, str) and SHA.fullmatch(commit):
+                return commit
     return None
+
+
+def installed_origin(tool_dir, bin_dir):
+    env_dir = tool_dir / PACKAGE
+    commit = origin(env_dir)
+    for name in COMMANDS:
+        command = bin_dir / name
+        try:
+            command.lstat()  # A dangling symlink is still an occupied path.
+        except FileNotFoundError:
+            continue
+        if commit is None:
+            return "unknown"
+        try:
+            launcher = env_dir.resolve(strict=True) / "bin" / name
+            if command.resolve(strict=True) != launcher or not launcher.is_file():
+                return "unknown"
+        except (FileNotFoundError, RuntimeError):
+            return "unknown"
+    if commit is not None:
+        return commit
+    try:
+        env_dir.lstat()
+    except FileNotFoundError:
+        return "absent"
+    return "unknown"
 
 
 def check_commands(bin_dir):
@@ -83,30 +107,36 @@ def check_commands(bin_dir):
                 )
 
 
-def check_snapshot(tool_dir):
+def check_snapshot(tool_dir, phase):
     with tempfile.TemporaryDirectory(prefix="jirawarrior-candidate-check-") as temporary:
         result = run(
-            [str(tool_dir / PACKAGE / "bin/python"), "-I",
+            [str(tool_dir / PACKAGE / "bin/python"), "-I", "-B",
              str(Path(__file__).with_name("check_tool_snapshot.py"))],
             cwd=temporary, check=False,
         )
         if result.returncode:
-            raise UpdateError("staged synthetic snapshot --check failed; no promotion attempted")
-        print("Staged synthetic snapshot --check passed (mock HTTP; no live Jira or state writes).")
+            raise UpdateError(f"{phase} synthetic snapshot --check failed")
 
 
-def restore_previous(uv, tool_dir, previous_sha, context):
+def restore_previous(uv, tool_dir, bin_dir, previous_sha, observed, context):
+    if installed_origin(tool_dir, bin_dir) != observed:
+        raise UpdateError(f"{context}: installation changed; refusing recovery; inspect before retry")
     recovery = run(
         [uv, "tool", "install", "--force", "--no-cache", "--python", "3.12",
          f"git+{REPOSITORY}@{previous_sha}"],
         check=False,
     )
-    recovered = origin(tool_dir)
+    recovered = installed_origin(tool_dir, bin_dir)
     if recovery.returncode or recovered != previous_sha:
         raise UpdateError(
-            f"{context}: recovery did not confirm PREVIOUS_SHA (observed {recovered or 'unknown'}); inspect before retry"
+            f"{context}: recovery did not confirm PREVIOUS_SHA (observed {recovered}); inspect before retry"
         )
-    check_commands(Path(run([uv, "tool", "dir", "--bin"]).stdout.strip()))
+    try:
+        check_commands(bin_dir)
+    except (OSError, UpdateError) as error:
+        raise UpdateError(
+            f"{context}: recovery could not verify PREVIOUS_SHA: {error}; inspect before retry"
+        ) from error
 
 
 def main(argv):
@@ -124,12 +154,18 @@ def main(argv):
     source = f"git+{REPOSITORY}@"
     try:
         tool_dir = Path(run([uv, "tool", "dir"]).stdout.strip())
-        known_origin = origin(tool_dir)
+        bin_dir = Path(run([uv, "tool", "dir", "--bin"]).stdout.strip())
+        known_origin = installed_origin(tool_dir, bin_dir)
+        if known_origin == "absent":
+            raise UpdateError(
+                "installed tool and both commands are absent; cannot confirm PREVIOUS_SHA; "
+                "reinstall the last independently verified SHA before retrying"
+            )
         if known_origin != previous_sha:
             raise UpdateError(
-                f"installed provenance is {known_origin or 'unknown'}, not supplied PREVIOUS_SHA; no update attempted"
+                f"installed provenance is {known_origin}, not supplied PREVIOUS_SHA; no update attempted"
             )
-        check_commands(Path(run([uv, "tool", "dir", "--bin"]).stdout.strip()))
+        check_commands(bin_dir)
         with tempfile.TemporaryDirectory(prefix="jirawarrior-tool-stage-") as temporary:
             staging = Path(temporary)
             staged_tools = staging / "tools"
@@ -146,10 +182,13 @@ def main(argv):
             run(
                 [uv, "tool", "install", "--python", "3.12", staged_spec], env=staged_env
             )
-            if origin(staged_tools) != target_sha:
+            if installed_origin(staged_tools, staged_bin) != target_sha:
                 raise UpdateError("staged tool provenance did not match TARGET_SHA")
             check_commands(staged_bin)
-            check_snapshot(staged_tools)
+            check_snapshot(staged_tools, "staged")
+            print("Staged synthetic snapshot --check passed (mock HTTP; no live Jira or state writes).")
+        if installed_origin(tool_dir, bin_dir) != previous_sha:
+            raise UpdateError("installed provenance changed during staging; no promotion attempted")
 
         result = run(
             [
@@ -165,39 +204,38 @@ def main(argv):
             ],
             check=False,
         )
-        if result.returncode == 0:
-            if origin(tool_dir) != target_sha:
-                raise UpdateError(
-                    "promotion returned success but installed provenance is not TARGET_SHA"
-                )
+        observed = installed_origin(tool_dir, bin_dir)
+        if result.returncode == 0 and observed == target_sha:
             try:
-                check_commands(Path(run([uv, "tool", "dir", "--bin"]).stdout.strip()))
-            except UpdateError as validation_error:
-                restore_previous(uv, tool_dir, previous_sha, "candidate verification failed")
+                check_commands(bin_dir)
+                check_snapshot(tool_dir, "installed")
+            except (OSError, UpdateError) as validation_error:
+                context = f"candidate verification failed: {validation_error}"
+                restore_previous(uv, tool_dir, bin_dir, previous_sha, observed, context)
                 raise UpdateError(
-                    "candidate verification failed; restored and verified PREVIOUS_SHA"
+                    f"{context}; restored and verified PREVIOUS_SHA"
                 ) from validation_error
             print(
                 f"Installed and verified {target_sha}; both commands pass --help and missing-token --check smoke; "
-                "staged synthetic snapshot --check passed (not live Jira acceptance)."
+                "staged and installed synthetic snapshot --check passed (not live Jira acceptance)."
             )
             return 0
 
-        # A failed process may have changed the environment. Inspect it before any retry.
-        observed = origin(tool_dir)
+        # A failed or incomplete promotion may have changed the environment.
         print(
-            f"Promotion exited {result.returncode}; observed installed provenance: {observed or 'unknown'}.",
+            f"Promotion exited {result.returncode}; observed installed provenance: {observed}.",
             file=sys.stderr,
         )
-        if observed not in (previous_sha, target_sha):
+        if observed not in (previous_sha, target_sha, "absent"):
             raise UpdateError(
-                "partial outcome has unknown provenance; refusing to overwrite it"
+                "partial outcome has unknown provenance; refusing to overwrite it; inspect before retry"
             )
         if observed == previous_sha:
             try:
-                check_commands(Path(run([uv, "tool", "dir", "--bin"]).stdout.strip()))
+                check_commands(bin_dir)
             except UpdateError as command_error:
-                restore_previous(uv, tool_dir, previous_sha, "previous SHA was unusable")
+                restore_previous(uv, tool_dir, bin_dir, previous_sha, observed,
+                                 "previous SHA was unusable")
                 raise UpdateError(
                     "promotion failed; previous command was unusable, restored and verified PREVIOUS_SHA"
                 ) from command_error
@@ -205,7 +243,7 @@ def main(argv):
                 "promotion failed; confirmed the previous exact-SHA installation remains usable"
             )
 
-        restore_previous(uv, tool_dir, previous_sha, "promotion failed")
+        restore_previous(uv, tool_dir, bin_dir, previous_sha, observed, "promotion failed")
         raise UpdateError(
             "promotion failed; recovered and verified the previous exact-SHA installation"
         )

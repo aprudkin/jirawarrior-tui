@@ -99,6 +99,36 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.posts[0][1], "/rest/agile/1.0/sprint/2/issue")
         self.assertEqual(session.view.sprint_choices, ())
 
+    async def test_confirmation_rechecks_account_changed_while_sprint_picker_was_open(self):
+        self.server.issues.append(issue(5, [{"id": 2}]))
+        session = self.session()
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        accepted = session.view.snapshot
+        shown = next(item.issue for item in session.view.items if item.issue.id == "2")
+        target = Sprint("2", "Sprint 2")
+        for failure, message in (("/rest/api/2/myself", "403"), (None, "Учётная запись изменилась")):
+            self.server.user = "me"
+            session.add_to_sprint(shown)
+            self.assertIn(target, session.view.sprint_choices)
+            self.server.fail_path = failure
+            self.server.user = "another"
+            session.add_to_sprint(shown, target)
+            await self.wait_until(lambda: not session.view.sprint_busy)
+            self.assertIn(message, session.view.sprint_notice or "")
+            self.assertIs(session.view.snapshot, accepted)
+            self.assertFalse(self.posts)
+
+        self.server.user = "me"
+        session.add_to_sprint(shown, target)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertFalse(self.posts)  # A mismatch requires a refresh with the original profile.
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        session.add_to_sprint(shown, target)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertEqual([entry[2] for entry in self.posts], [{"issues": ["2"]}])
+
     async def test_a_adds_selected_issue_and_keeps_id_when_it_moves_between_tables(self):
         app = self.app()
         async with app.run_test(size=(100, 30)) as pilot:

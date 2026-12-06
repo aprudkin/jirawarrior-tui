@@ -10,10 +10,12 @@ import sys
 import sysconfig
 from pathlib import Path
 
-from check_attempt import candidate, environment, git, load, run
+from check_attempt import candidate, environment, git, latest_full, load, record_full_start, run
 
 ROOT = Path(__file__).resolve().parents[1]
 FAST_TESTS = ("configuration", "sprint", "sprint_api")
+CHECK_INPUTS = ("src", "tests", "scripts", ".githooks", ".gitignore", "pyproject.toml", "uv.lock", ":(glob)**/*.py")
+FULL_SAVED = "publication-ready"
 
 
 def profiles():
@@ -44,15 +46,48 @@ def dependencies():
     return sorted({str(file.absolute()) for file in paths})
 
 
-def full_receipt(attempt):
-    directory, receipt = load(ROOT, attempt)
-    command = [sys.executable, "-B", str(ROOT / "scripts/verify.py"), "_run", "full"]
+def check_command(profile):
+    return [sys.executable, "-B", str(ROOT / "scripts/verify.py"), "_run", profile]
+
+
+def reject_hidden_entries(entries):
+    # ls-files -v prints S for skip-worktree and lowercases assume-unchanged tags.
+    for entry in entries.split(b"\0"):
+        if entry.startswith(b"S ") or entry[:1].islower():
+            path = os.fsdecode(entry[2:])
+            raise ValueError(f"Hidden tracked path {path!r}: clear assume-unchanged/skip-worktree and rerun checks")
+
+
+def require_clean_candidate():
+    reject_hidden_entries(git(ROOT, "ls-files", "-v", "-z"))
+    if git(ROOT, "status", "--porcelain", "--untracked-files=all").strip():
+        raise ValueError("Main publication requires a clean candidate; commit intended changes and rerun full")
+
+
+def full_receipt(attempt=None, *, expected_head=None):
+    require_clean_candidate()
+    latest = latest_full(ROOT)
+    if attempt is not None and attempt != latest:
+        raise ValueError(f"Only the latest started full attempt ({latest}) can authorize main publication")
+    try:
+        directory, receipt = load(ROOT, latest)
+    except ValueError as error:
+        raise ValueError("Latest full attempt has no readable receipt; inspect it or rerun full") from error
+    if receipt["outcome"] != "PASS":
+        raise ValueError(f"Latest full did not pass ({receipt['outcome']}); inspect {directory} or rerun full")
+    if not (directory / FULL_SAVED).is_dir():
+        raise ValueError(f"Latest full receipt was not saved successfully; inspect {directory} or rerun full")
+    command = check_command("full")
     current = candidate(ROOT)
-    if not (receipt["outcome"] == "PASS" and receipt["label"] == "full"
+    if expected_head is not None and current["head"] != expected_head:
+        raise ValueError("Run full in the actual outgoing main candidate checkout")
+    if not (receipt["label"] == "full"
             and receipt["command"] == command and receipt["repository"] == str(ROOT)
             and receipt["candidate"] == receipt.get("candidateAfter") == current
             and receipt["environment"] == environment(command, dependencies())):
         raise ValueError("No current full receipt for this exact candidate/environment; rerun full")
+    if latest != latest_full(ROOT):
+        raise ValueError("A newer full attempt started during verification; verify its receipt")
     return directory
 
 
@@ -61,15 +96,7 @@ def pre_push():
         _, local_sha, remote_ref, _ = line.split()
         if remote_ref != "refs/heads/main" or set(local_sha) == {"0"}:
             continue
-        if git(ROOT, "rev-parse", "HEAD").decode().strip() != local_sha:
-            raise ValueError("Run full in the actual outgoing main candidate checkout")
-        if git(ROOT, "status", "--porcelain", "--untracked-files=all").strip():
-            raise ValueError("Main publication requires a clean full-checked candidate")
-        saved = subprocess.run(["git", "config", "--local", "--get", "checks.fullReceipt"], cwd=ROOT,
-                               capture_output=True, text=True, check=False)
-        if saved.returncode:
-            raise ValueError("Run full before main promotion/push")
-        full_receipt(saved.stdout.strip())
+        full_receipt(expected_head=local_sha)
     return 0
 
 
@@ -125,16 +152,23 @@ def main():
             parser.error(args.mode + " does not accept an ID/profile")
         profile = args.mode
     if profile == "pre-commit":
-        if subprocess.run(["git", "diff", "--quiet", "--", "src", "tests", "scripts", ".githooks", "pyproject.toml", "uv.lock"],
-                          cwd=ROOT, check=False).returncode:
+        # Preserve the hook's index, including temporary indexes used by git commit.
+        reject_hidden_entries(subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=ROOT))
+        if subprocess.run(["git", "diff", "--quiet", "--", *CHECK_INPUTS], cwd=ROOT, check=False).returncode:
             raise ValueError("Unstaged check inputs: stage intended code before committing")
+        if subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", *CHECK_INPUTS],
+                                   cwd=ROOT):
+            raise ValueError("Untracked check inputs: add intended files or remove them before committing")
         subprocess.run(["git", "diff", "--cached", "--check"], cwd=ROOT, check=True)
         profile = "fast"
-    result = run(ROOT, [sys.executable, "-B", str(ROOT / "scripts/verify.py"), "_run", profile],
-                 profile, timeout=1800 if profile == "full" else 600, dependencies=dependencies())
+    attempt = record_full_start(ROOT) if profile == "full" else None
+    result = run(ROOT, check_command(profile), profile, timeout=1800 if profile == "full" else 600,
+                 attempt=attempt, dependencies=dependencies())
+    if attempt is not None and result["outcome"] == "PASS":
+        # An observable result.json is not proof that its fsync succeeded.
+        # Publish this per-attempt witness only after run has returned successfully.
+        (Path(result["directory"]) / FULL_SAVED).mkdir(mode=0o700)
     print(json.dumps(result))
-    if result["outcome"] == "PASS" and profile == "full":
-        subprocess.run(["git", "config", "--local", "checks.fullReceipt", result["attempt"]], cwd=ROOT, check=True)
     return 0 if result["outcome"] == "PASS" else 1
 
 

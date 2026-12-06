@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -35,17 +36,21 @@ class ToolUpdateTests(unittest.TestCase):
                 }
             )
         )
-        installed_bin = self.root / "tool/bin"
-        installed_bin.mkdir(parents=True)
+        self.installed_bin = self.root / "tool/bin"
+        self.installed_bin.mkdir(parents=True)
+        launchers = self.root / "tool/jirawarrior-tui/bin"
+        launchers.mkdir()
+        launcher_script = (
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "print(json.dumps([os.getcwd(), sys.argv[1:]]), file=open(os.environ['COMMAND_CWDS'], 'a'))\n"
+            "if '--check' in sys.argv: print('Переменная окружения с токеном отсутствует', file=sys.stderr); raise SystemExit(1)\n"
+            "print('usage: {name} [options]')\n"
+        )
         for name in ("jirawarrior", "jw"):
-            command = installed_bin / name
-            command.write_text(
-                "#!/usr/bin/env python3\nimport json, os, sys\n"
-                "print(json.dumps([os.getcwd(), sys.argv[1:]]), file=open(os.environ['COMMAND_CWDS'], 'a'))\n"
-                "if '--check' in sys.argv: print('Переменная окружения с токеном отсутствует', file=sys.stderr); raise SystemExit(1)\n"
-                "print('usage: " + name + " [options]')\n"
-            )
+            command = launchers / name
+            command.write_text(launcher_script.format(name=name))
             command.chmod(0o755)
+            (self.installed_bin / name).symlink_to(command)
         uv = self.root / "bin/uv"
         uv.parent.mkdir()
         uv.write_text("""#!/usr/bin/env python3
@@ -61,59 +66,67 @@ if args[:2] == ["tool", "dir"]:
 if args[:2] == ["tool", "install"]:
     spec = args[-1]
     sha = spec.rsplit("@", 1)[-1]
-    if pathlib.Path(os.environ["UV_TOOL_DIR"]) != pathlib.Path(os.environ["STATE"]).parent / "tool":
-        # Candidate staging succeeds unless fixture asks to fail preparation.
-        if os.environ.get("FAIL_STAGE"):
-            raise SystemExit(17)
-        target = pathlib.Path(os.environ["UV_TOOL_BIN_DIR"])
-        target.mkdir(parents=True, exist_ok=True)
-        tools = pathlib.Path(os.environ["UV_TOOL_DIR"])
-        metadata = tools / "jirawarrior-tui/lib/python3.12/site-packages/jirawarrior_tui-0.2.0.dist-info"
-        metadata.mkdir(parents=True, exist_ok=True)
-        (metadata / "direct_url.json").write_text(json.dumps({"url": "https://github.com/aprudkin/jirawarrior-tui.git", "vcs_info": {"vcs": "git", "commit_id": sha}}))
-        candidate = tools / "jirawarrior-tui"
-        subprocess.run([os.environ["TEST_PYTHON"], "-m", "venv", "--without-pip", str(candidate)], check=True)
-        python = candidate / "bin/python"
-        site = pathlib.Path(subprocess.check_output([str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True).strip())
-        (site / "test-dependencies.pth").write_text(os.environ["TEST_SITE"])
-        package = site / "jira_overview"
-        shutil.copytree(os.environ["TEST_SOURCE"], package, ignore=shutil.ignore_patterns("__pycache__"))
-        if os.environ.get("FAIL_SNAPSHOT"):
-            with (package / "core.py").open("a") as f:
-                f.write("\\nasync def broken_snapshot(self):\\n    raise RuntimeError('synthetic broken staged snapshot')\\nJira.snapshot = broken_snapshot\\n")
-        for name in ("jirawarrior", "jw"):
-            p = target / name
-            p.write_text("#!/usr/bin/env python3\\nimport json, os, sys\\nprint(json.dumps([os.getcwd(), sys.argv[1:]]), file=open(os.environ['COMMAND_CWDS'], 'a'))\\nif '--check' in sys.argv: print('Переменная окружения с токеном отсутствует', file=sys.stderr); raise SystemExit(1)\\nprint('usage: " + name + " [options]')\\n")
-            p.chmod(0o755)
-        raise SystemExit()
-    if os.environ.get("FAIL_RECOVERY") and sha == os.environ["OLD_SHA"]:
-        raise SystemExit(29)
     state = pathlib.Path(os.environ["STATE"])
     tool_dir = pathlib.Path(os.environ["UV_TOOL_DIR"])
-    if "--tool-dir" in args:
-        tool_dir = pathlib.Path(args[args.index("--tool-dir") + 1])
+    bindir = pathlib.Path(os.environ["UV_TOOL_BIN_DIR"])
     env_dir = tool_dir / "jirawarrior-tui"
+    staged = tool_dir != state.parent / "tool"
+    promoting = not staged and sha != os.environ["OLD_SHA"]
+    if staged and os.environ.get("FAIL_STAGE"):
+        raise SystemExit(17)
+    if os.environ.get("FAIL_RECOVERY") and sha == os.environ["OLD_SHA"]:
+        raise SystemExit(29)
+    if promoting and os.environ.get("FAIL_PROMOTION_BEFORE"):
+        if os.environ.get("BREAK_PREVIOUS"):
+            (env_dir / "bin/jw").write_text("#!/usr/bin/env python3\\nraise SystemExit(1)\\n")
+        raise SystemExit(23)
+    if promoting and (remainder := os.environ.get("ERASE_PROMOTION")):
+        shutil.rmtree(env_dir)
+        for name in ("jirawarrior", "jw"):
+            (bindir / name).unlink()
+        if remainder == "dangling-env":
+            env_dir.symlink_to(tool_dir / "missing", target_is_directory=True)
+        elif remainder == "dangling-jw":
+            (bindir / "jw").symlink_to(bindir / "missing")
+        state.unlink()
+        raise SystemExit(23)
     metadata = env_dir / "lib/python3.12/site-packages/jirawarrior_tui-0.2.0.dist-info"
     metadata.mkdir(parents=True, exist_ok=True)
-    if os.environ.get("FAIL_PROMOTION_BEFORE") and sha != os.environ["OLD_SHA"]:
-        if os.environ.get("BREAK_PREVIOUS"):
-            (tool_dir / "bin/jw").write_text("#!/usr/bin/env python3\\nraise SystemExit(1)\\n")
-        raise SystemExit(23)
-    (metadata / "direct_url.json").write_text(json.dumps({"url": "https://github.com/aprudkin/jirawarrior-tui.git", "vcs_info": {"vcs": "git", "commit_id": sha}}))
-    if os.environ.get("UNKNOWN_PROMOTION") and sha != os.environ["OLD_SHA"]:
+    if promoting and os.environ.get("UNKNOWN_PROMOTION"):
         (metadata / "direct_url.json").unlink()
         raise SystemExit(23)
-    bindir = tool_dir / "bin"
+    (metadata / "direct_url.json").write_text(json.dumps({"url": "https://github.com/aprudkin/jirawarrior-tui.git", "vcs_info": {"vcs": "git", "commit_id": sha}}))
+    subprocess.run([os.environ["TEST_PYTHON"], "-m", "venv", "--without-pip", str(env_dir)], check=True)
+    python = env_dir / "bin/python"
+    site = pathlib.Path(subprocess.check_output([str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True).strip())
+    (site / "test-dependencies.pth").write_text(os.environ["TEST_SITE"])
+    package = site / "jira_overview"
+    shutil.copytree(os.environ["TEST_SOURCE"], package, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    if (staged and os.environ.get("FAIL_SNAPSHOT")) or (promoting and os.environ.get("FAIL_INSTALLED_SNAPSHOT")):
+        with (package / "core.py").open("a") as f:
+            f.write("\\nasync def broken_snapshot(self):\\n    raise RuntimeError('synthetic broken snapshot')\\nJira.snapshot = broken_snapshot\\n")
     bindir.mkdir(parents=True, exist_ok=True)
     for name in ("jirawarrior", "jw"):
-        p = bindir / name
-        if ((os.environ.get("BAD_TARGET_HELP") and sha != os.environ["OLD_SHA"])
+        p = env_dir / "bin" / name
+        if ((os.environ.get("BAD_TARGET_HELP") and promoting)
                 or (os.environ.get("BAD_RECOVERY_HELP") and "--no-cache" in args)):
             p.write_text("#!/usr/bin/env python3\\nprint('broken')\\n")
         else:
-            p.write_text("#!/usr/bin/env python3\\nimport json, os, sys\\nprint(json.dumps([os.getcwd(), sys.argv[1:]]), file=open(os.environ['COMMAND_CWDS'], 'a'))\\nif '--check' in sys.argv: print('Переменная окружения с токеном отсутствует', file=sys.stderr); raise SystemExit(1)\\nprint('usage: " + name + " [options]')\\n")
-        p.chmod(0o644 if os.environ.get("BAD_TARGET_LAUNCH") and sha != os.environ["OLD_SHA"] else 0o755)
-    if os.environ.get("PARTIAL_PROMOTION") and sha != os.environ["OLD_SHA"]:
+            p.write_text(os.environ["TEST_LAUNCHER"].format(name=name))
+        p.chmod(0o644 if promoting and os.environ.get("BAD_TARGET_LAUNCH") else 0o755)
+        entrypoint = bindir / name
+        entrypoint.unlink(missing_ok=True)
+        entrypoint.symlink_to(p)
+    if staged:
+        raise SystemExit()
+    if promoting and os.environ.get("FOREIGN_PROMOTION_ENTRYPOINT"):
+        foreign = tool_dir / "other-tool/bin/jw"
+        foreign.parent.mkdir(parents=True)
+        shutil.copy2(env_dir / "bin/jw", foreign)
+        (bindir / "jw").unlink()
+        (bindir / "jw").symlink_to(foreign)
+        raise SystemExit(23)
+    if promoting and os.environ.get("PARTIAL_PROMOTION"):
         state.write_text(json.dumps({"sha": sha, "usable": False}))
         raise SystemExit(23)
     state.write_text(json.dumps({"sha": sha, "usable": True}))
@@ -124,17 +137,19 @@ raise SystemExit(99)
         self.env = os.environ.copy()
         self.env.update(
             {
+                "TMPDIR": str(self.root),
                 "PATH": f"{uv.parent}:{self.env['PATH']}",
                 "UV_LOG": str(self.uv_log),
                 "COMMAND_CWDS": str(self.root / "command-cwds.jsonl"),
                 "UV_TOOL_DIR": str(self.root / "tool"),
-                "UV_TOOL_BIN_DIR": str(self.root / "tool/bin"),
+                "UV_TOOL_BIN_DIR": str(self.installed_bin),
                 "UV_CACHE_DIR": str(self.root / "cache"),
                 "STATE": str(self.state),
                 "OLD_SHA": OLD,
                 "TEST_PYTHON": sys.executable,
                 "TEST_SITE": sysconfig.get_path("purelib"),
                 "TEST_SOURCE": str(ROOT / "src/jira_overview"),
+                "TEST_LAUNCHER": launcher_script,
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
@@ -220,6 +235,38 @@ raise SystemExit(99)
         calls = [json.loads(line) for line in self.uv_log.read_text().splitlines()]
         self.assertFalse(any("--no-cache" in call for call in calls))
 
+    def test_failed_promotion_recovers_when_entire_installation_disappears(self):
+        result = self.run_update(NEW, OLD, ERASE_PROMOTION="all")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("observed installed provenance: absent", result.stderr)
+        self.assertIn("recovered and verified the previous exact-SHA installation", result.stderr)
+        self.assertEqual(json.loads(self.state.read_text()), {"sha": OLD, "usable": True})
+
+    def test_dangling_environment_is_not_treated_as_an_absent_installation(self):
+        result = self.run_update(NEW, OLD, ERASE_PROMOTION="dangling-env")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown provenance; refusing to overwrite", result.stderr)
+        self.assertEqual(
+            (self.root / "tool/jirawarrior-tui").readlink(), self.root / "tool/missing"
+        )
+        self.assertFalse(self.state.exists())
+
+    def test_dangling_entrypoint_is_not_treated_as_an_absent_installation(self):
+        result = self.run_update(NEW, OLD, ERASE_PROMOTION="dangling-jw")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown provenance; refusing to overwrite", result.stderr)
+        self.assertEqual(
+            (self.root / "tool/bin/jw").readlink(), self.root / "tool/bin/missing"
+        )
+        self.assertFalse(self.state.exists())
+
+    def test_absence_at_start_does_not_authorize_recovery_from_unverified_sha(self):
+        shutil.rmtree(self.root / "tool")
+        result = self.run_update(NEW, OLD)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot confirm PREVIOUS_SHA", result.stderr)
+        self.assertFalse((self.root / "tool").exists())
+
     def test_recovery_with_matching_sha_but_broken_commands_is_not_verified(self):
         result = self.run_update(NEW, OLD, PARTIAL_PROMOTION="1", BAD_RECOVERY_HELP="1")
         self.assertNotEqual(result.returncode, 0)
@@ -240,6 +287,16 @@ raise SystemExit(99)
                 }
             )
         )
+        other_distribution = metadata.parents[1] / "other-1.0.dist-info"
+        other_distribution.mkdir()
+        (other_distribution / "direct_url.json").write_text(
+            json.dumps(
+                {
+                    "url": "https://github.com/aprudkin/jirawarrior-tui.git",
+                    "vcs_info": {"vcs": "git", "commit_id": OLD},
+                }
+            )
+        )
         result = self.run_update(NEW, OLD)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("installed provenance is unknown", result.stderr)
@@ -250,6 +307,43 @@ raise SystemExit(99)
             json.loads(line) for line in self.uv_log.read_text().splitlines()
         ]
         self.assertFalse(any(call[:2] == ["tool", "install"] for call in invocations))
+
+    def test_foreign_entrypoint_blocks_promotion_even_with_known_environment(self):
+        command = self.installed_bin / "jw"
+        foreign = self.root / "tool/other-tool/bin/jw"
+        foreign.parent.mkdir(parents=True)
+        shutil.copy2(command, foreign)
+        command.unlink()
+        command.symlink_to(foreign)
+
+        result = self.run_update(NEW, OLD)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installed provenance is unknown", result.stderr)
+        self.assertEqual(command.readlink(), foreign)
+        self.assertEqual(json.loads(self.state.read_text()), {"sha": OLD, "usable": True})
+
+    def test_foreign_entrypoint_blocks_recovery_even_with_known_environment(self):
+        result = self.run_update(NEW, OLD, FOREIGN_PROMOTION_ENTRYPOINT="1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown provenance; refusing to overwrite", result.stderr)
+        self.assertEqual(
+            (self.installed_bin / "jw").readlink(), self.root / "tool/other-tool/bin/jw"
+        )
+
+    def test_another_dist_info_blocks_update_even_without_direct_url(self):
+        stale = (
+            self.root
+            / "tool/jirawarrior-tui/lib/python3.11/site-packages/jirawarrior_tui-0.1.0.dist-info"
+        )
+        stale.mkdir(parents=True)
+
+        result = self.run_update(NEW, OLD)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installed provenance is unknown", result.stderr)
+        self.assertEqual(json.loads(self.state.read_text()), {"sha": OLD, "usable": True})
 
     def test_partial_promotion_is_reconciled_then_recovered_from_exact_sha(self):
         result = self.run_update(NEW, OLD, PARTIAL_PROMOTION="1")
@@ -316,11 +410,20 @@ raise SystemExit(99)
             json.loads(self.state.read_text()), {"sha": OLD, "usable": True}
         )
 
+    def test_broken_installed_snapshot_restores_previous_sha_despite_passing_stage(self):
+        result = self.run_update(NEW, OLD, FAIL_INSTALLED_SNAPSHOT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Staged synthetic snapshot --check passed", result.stdout)
+        self.assertIn("installed synthetic snapshot --check failed", result.stderr)
+        self.assertIn("restored and verified PREVIOUS_SHA", result.stderr)
+        self.assertNotIn("Installed and verified", result.stdout)
+        self.assertEqual(json.loads(self.state.read_text()), {"sha": OLD, "usable": True})
+
     def test_success_checks_both_staged_commands_then_promotes_exact_sha(self):
         result = self.run_update(NEW, OLD)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("missing-token --check smoke", result.stdout)
-        self.assertIn("staged synthetic snapshot --check passed", result.stdout)
+        self.assertIn("staged and installed synthetic snapshot --check passed", result.stdout)
         self.assertIn("not live Jira acceptance", result.stdout)
         self.assertEqual(
             json.loads(self.state.read_text()), {"sha": NEW, "usable": True}

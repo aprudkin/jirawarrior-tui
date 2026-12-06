@@ -4,12 +4,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import datetime
-import math
 from pathlib import Path
 import time
 from typing import Awaitable, Callable
 
-from .core import Issue, Jira, OverviewError, ProfileBusy, Snapshot, Sprint, State
+from .core import AccountChanged, Issue, Jira, OverviewError, ProfileBusy, Snapshot, Sprint, State
 from .processes import LockOwner, find_lock_owner, stop_lock_owner
 from .settings import validate_refresh_seconds
 
@@ -53,6 +52,7 @@ class ReviewSession:
         self._jira, self._state_dir, self._interval = jira, state_dir, interval
         self._browser, self._on_change = browser, on_change
         self._state: State | None = None
+        self._account_changed = False
         self._view = ReviewView()
         self._refresh_task: asyncio.Task | None = None
         self._open_task: asyncio.Task | None = None
@@ -123,6 +123,9 @@ class ReviewSession:
         if self._view.refreshing or self._view.opening:
             self._replace_view(sprint_notice="Дождитесь завершения текущей операции и повторите A.")
             return
+        if self._account_changed:
+            self._replace_view(sprint_notice="Запись запрещена: обновите обзор с исходной учётной записью.")
+            return
         snapshot = self._view.snapshot
         if (snapshot is None or self._state is None or not shown.tracked
                 or not any(item.id == shown.id for item in snapshot.issues)):
@@ -148,11 +151,11 @@ class ReviewSession:
             return
         self._replace_view(sprint_busy=True, sprint_notice="Добавление в спринт…", open_notice=None,
                            sprint_issue=None, sprint_choices=())
-        self._sprint_task = asyncio.create_task(self._add_to_sprint(shown, target))
+        self._sprint_task = asyncio.create_task(self._add_to_sprint(shown, target, snapshot.user_id))
 
-    async def _add_to_sprint(self, shown: Issue, target: Sprint) -> None:
+    async def _add_to_sprint(self, shown: Issue, target: Sprint, expected_user: str) -> None:
         try:
-            added = await self._jira.add_to_sprint(shown, target)
+            added = await self._jira.add_to_sprint(shown, target, expected_user)
             if self._closing:
                 return
             self._replace_view(sprint_notice=("Добавление в спринт подтверждено Jira." if added else
@@ -160,6 +163,8 @@ class ReviewSession:
             self._replace_view(refreshing=True)
             await self._refresh()
         except OverviewError as exc:
+            if isinstance(exc, AccountChanged):
+                self._account_changed = True
             if not self._closing:
                 self._replace_view(sprint_notice=str(exc))
         finally:
@@ -218,10 +223,16 @@ class ReviewSession:
         if self._next_tick is None:
             return None
         deadline = self._next_tick
-        if self._jira.retry_at > deadline:
-            deadline += math.ceil((self._jira.retry_at - deadline) / self._interval) * self._interval
-        return datetime.fromtimestamp(time.time() + max(0, deadline - time.monotonic())).astimezone().strftime(
-            "%H:%M:%S %Z")
+        retry_at = self._jira.retry_at
+        if retry_at > deadline:
+            # Round up to the next tick without forming a potentially enormous tick count.
+            deadline = retry_at + (deadline - retry_at) % self._interval
+        delay = max(0, deadline - time.monotonic())
+        try:
+            return datetime.fromtimestamp(time.time() + delay).astimezone().strftime("%H:%M:%S %Z")
+        except (OverflowError, OSError, ValueError):
+            # Retry-After can exceed the platform's calendar range; the monotonic gate still applies.
+            return f"не раньше чем через {delay:.0f} с"
 
     async def _timer(self) -> None:
         try:
@@ -243,16 +254,19 @@ class ReviewSession:
         except asyncio.CancelledError:
             pass
 
+    def _claim_profile(self, user_id: str) -> None:
+        if self._state is None:
+            self._state = State(self._state_dir, self._jira.url, user_id)
+        self._account_changed = self._state.user != user_id
+        if self._account_changed:
+            raise AccountChanged()
+
     async def _refresh(self) -> None:
-        error = None
         try:
-            snapshot = await self._jira.snapshot()
+            snapshot = await self._jira.snapshot(on_identity=self._claim_profile)
             if self._closing:
                 return
-            if self._state and self._state.user != snapshot.user_id:
-                raise OverviewError("Учётная запись изменилась; перезапустите приложение для нового профиля.")
-            if self._state is None:
-                self._state = State(self._state_dir, self._jira.url, snapshot.user_id)
+            assert self._state is not None  # Claimed after /myself, before the rest of the snapshot.
             self._state.ingest(snapshot)
             if self._closing:
                 return
@@ -262,10 +276,9 @@ class ReviewSession:
                                user_id=snapshot.user_id, updated_at=updated, refresh_error=None,
                                profile_busy=False, lock_owner=None, recovery_notice=None)
         except OverviewError as exc:
-            error = str(exc)
             if not self._closing:
                 self._conflict_path = exc.lock_path if isinstance(exc, ProfileBusy) else None
-                self._replace_view(refresh_error=error, profile_busy=isinstance(exc, ProfileBusy),
+                self._replace_view(refresh_error=str(exc), profile_busy=isinstance(exc, ProfileBusy),
                                    lock_owner=None)
         finally:
             self._refresh_task = None
@@ -280,8 +293,8 @@ class ReviewSession:
                 return
             if self._state is None:
                 raise OverviewError("Локальное состояние недоступно; отметки НЕ сохранены.")
-            self._state.acknowledge(shown)
-            self._replace_view(items=self._items(self._view.snapshot))
+            if self._state.acknowledge(shown):
+                self._replace_view(items=self._items(self._view.snapshot))
         except OverviewError as exc:
             if not self._closing:
                 self._replace_view(open_notice=str(exc))

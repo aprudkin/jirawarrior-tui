@@ -1,8 +1,10 @@
 """Overview input integration checks; synthetic Jira only."""
 import unittest
+from unittest.mock import patch
 
 from support.jira import comment, issue
 from support.overview import OverviewCase
+from textual.events import Click, MouseDown, MouseUp
 from textual.widgets import Static
 
 from jira_overview.app import IssueTable
@@ -88,6 +90,79 @@ class OverviewInputTests(OverviewCase):
                 self.assertNotIn("NEW", str(table.get_row_at(table.cursor_row)))
                 self.assertEqual(len(self.server.requests), requests)
 
+    async def test_delayed_control_click_cannot_acknowledge_a_repainted_row(self):
+        self.server.issues = [issue(1), issue(2)]
+        async with self.running() as (app, pilot):
+            table = app.query_one("#other", IssueTable)
+            profile = next(self.state_dir.glob("*.json"))
+            # First change the clicked issue in place, then insert a NEW issue above it.
+            for expected_first in ("1", "3"):
+                with self.subTest(expected_first=expected_first):
+                    self.assertEqual(table._key_at(0), "1")
+                    held = []
+                    post = table.post_message
+
+                    def hold_click(message):
+                        if isinstance(message, Click):
+                            held.append(message)
+                            return True
+                        return post(message)
+
+                    with patch.object(table, "post_message", side_effect=hold_click):
+                        await pilot.click(table, offset=(0, table.header_height), control=True)
+                    click, = held
+                    if expected_first == "1":
+                        self.server.issues[0]["comments"].append(comment(12))
+                    else:
+                        self.server.issues.append(issue(3))
+                    await self.refresh(app, pilot)
+                    self.assertEqual(table._key_at(0), expected_first)
+                    saved = profile.read_bytes()
+                    table.post_message(click)
+                    await self.settled(app, pilot)
+                    self.assertEqual(self.opened, [])
+                    self.assertEqual(profile.read_bytes(), saved)
+                    self.assertEqual(table._key_at(table.cursor_row), "1")
+
+            await pilot.click(table, offset=(0, table.header_height), control=True)
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-3"])
+            self.assertNotIn("NEW", self.visible(app))
+            self.assertIn("Comment +1", self.visible(app))
+
+    async def test_refresh_between_mouse_down_and_up_cancels_the_gesture(self):
+        self.server.issues = [issue(1), issue(2)]
+        async with self.running() as (app, pilot):
+            table = app.query_one("#other", IssueTable)
+            x, y = table.region.x + 1, table.region.y + table.header_height
+
+            def send(event: type[MouseDown] | type[MouseUp]):
+                # Pilot.click synthesizes Click; use the driver's entry point instead,
+                # so the application itself constructs Click when it receives MouseUp.
+                app.post_message(event(None, x, y, 0, 0, 1, shift=False, meta=False, ctrl=True))
+
+            self.assertEqual(table._key_at(0), "1")
+            send(MouseDown)
+            await pilot.pause()
+            self.assertIs(app.focused, table)
+            self.server.issues.append(issue(3))
+            await self.refresh(app, pilot)
+            self.assertEqual(table._key_at(0), "3")
+            profile = next(self.state_dir.glob("*.json"))
+            saved = profile.read_bytes()
+
+            send(MouseUp)
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [])
+            self.assertEqual(profile.read_bytes(), saved)
+            self.assertEqual(table._key_at(table.cursor_row), "1")
+
+            send(MouseDown)
+            send(MouseUp)
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-3"])
+            self.assertNotIn("NEW", self.visible(app))
+
     async def test_enter_and_control_click_acknowledge(self):
         async with self.running() as (app, pilot):
             self.server.issues[0]["comments"].append(comment(12))
@@ -154,12 +229,22 @@ class OverviewInputTests(OverviewCase):
         self.server.issues = []
         async with self.running() as (app, pilot):
             self.assertIn("нет задач", str(app.query_one("#other-heading", Static).render()))
-            await pilot.press("enter")
+            await pilot.press("up", "down", "pageup", "pagedown", "ctrl+end", "enter")
+            self.assertEqual(app.query_one("#sprint", IssueTable).cursor_row, 0)
             self.assertFalse(self.opened)
             self.server.issues = [issue(i) for i in range(1, 31)]
             await self.refresh(app, pilot)
             await pilot.press("tab", "down", "down", "pagedown")
             table = app.query_one("#other", IssueTable)
+            self.assertIs(app.focused, table)
+            self.assertEqual(table.cursor_row, 2 + max(1, table.size.height - 2))
+            await pilot.press("pageup")
+            self.assertEqual(table.cursor_row, 2)
+            await pilot.press("ctrl+end", "down", "pagedown")
+            self.assertEqual(table.cursor_row, 29)
+            await pilot.press("ctrl+home", "up", "pageup")
+            self.assertEqual(table.cursor_row, 0)
+            await pilot.press("pagedown")
             key = table.get_row_at(table.cursor_row)[0].plain.split()[0]
             await self.refresh(app, pilot)
             self.assertEqual(table.get_row_at(table.cursor_row)[0].plain.split()[0], key)

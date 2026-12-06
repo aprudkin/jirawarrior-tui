@@ -17,8 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
-# Reused verbatim from instruction_patches.atomic_create. Kept standalone so the
-# same runner can be vendored by Jira without installing Pi or its patch engine.
+# Receipt creation from instruction_patches.atomic_create, kept standalone so
+# the runner can be vendored without installing Pi or its patch engine.
 def atomic_create(path, data, mode):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     with os.fdopen(fd, "wb") as stream:
@@ -26,7 +26,11 @@ def atomic_create(path, data, mode):
         os.fchmod(stream.fileno(), mode)
         stream.flush()
         os.fsync(stream.fileno())
-    directory = os.open(path.parent, os.O_RDONLY)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    directory = os.open(path, os.O_RDONLY)
     try:
         os.fsync(directory)
     finally:
@@ -133,6 +137,28 @@ def store(repo):
         raise ValueError("Unsafe receipt owner")
     os.chmod(root, 0o700)
     return root
+
+
+def record_full_start(repo):
+    """Reserve publication order before probing inputs or launching checks."""
+    root = store(repo)
+    attempt = str(uuid.uuid4())
+    pending = root / (".full-start-" + attempt)
+    atomic_create(pending, (attempt + "\n").encode(), 0o600)
+    try:
+        # This replacement, not the clock or finish order, defines the latest start.
+        pending.replace(root / ".latest-full")
+        sync_directory(root)
+    finally:
+        pending.unlink(missing_ok=True)
+    return attempt
+
+
+def latest_full(repo):
+    try:
+        return (store(repo) / ".latest-full").read_text().strip()
+    except FileNotFoundError as error:
+        raise ValueError("Run full before main promotion/push") from error
 
 
 def attempt_path(repo, attempt):
