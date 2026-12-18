@@ -239,7 +239,8 @@ class Overview(App):
                 yield Static("Загрузка Jira…", id="connection", markup=False)
                 yield Static("", id="notice", markup=False)
                 yield OverviewPresentation(id="presentation")
-            yield ThemePanel(self.available_themes, id="themes")
+            yield ThemePanel(self.available_themes, self._theme_path.with_name("theme-list.json"),
+                             id="themes")
             yield SettingsPanel(id="settings")
         yield Footer()
 
@@ -350,15 +351,12 @@ class Overview(App):
         else:
             self._capture_panel_focus()
         self._theme_before_preview = self.theme
-        self.query_one("#themes").display = True
-        choices = self.query_one("#theme-list", OptionList)
-        choices.highlighted = choices.get_option_index(self.current_theme.name)
-        choices.focus()
-        self.call_after_refresh(choices.scroll_to_highlight)
+        self.query_one(ThemePanel).open_list(self.current_theme.name)
 
     @on(OptionList.OptionHighlighted, "#theme-list")
     def preview_theme(self, event: OptionList.OptionHighlighted):
-        if self._theme_before_preview is not None and event.option_id is not None:
+        if (self._theme_before_preview is not None and event.option_id is not None
+                and event.option is event.option_list.highlighted_option):
             self.theme = event.option_id
 
     @on(Button.Pressed, "#theme-close")

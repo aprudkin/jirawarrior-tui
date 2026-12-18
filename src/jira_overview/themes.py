@@ -1,4 +1,4 @@
-"""Offline theme picker and one atomic preference, separate from Jira profiles."""
+"""Offline theme picker with preferences separate from Jira profiles."""
 from __future__ import annotations
 
 import json
@@ -552,9 +552,13 @@ def write_theme(path: Path, name: str) -> None:
 
 
 class ThemePanel(Vertical):
-    """A docked picker: mouse selects a preview; Enter alone commits it."""
+    """List edits take effect immediately; only Enter commits the preview."""
     BINDINGS = [Binding("enter", "app.confirm_theme", "Сохранить", priority=True),
-                Binding("escape", "app.cancel_theme", "Отменить", priority=True)]
+                Binding("escape", "app.cancel_theme", "Отменить", priority=True),
+                Binding("f,F", "favorite", "В избранное", show=False),
+                Binding("v,V", "filter_favorites", "Избранное", show=False),
+                Binding("d,D,delete,backspace", "remove_theme", "Удалить", show=False),
+                Binding("u,U", "restore_theme", "Вернуть", show=False)]
     DEFAULT_CSS = """
     ThemePanel {
         display: none;
@@ -572,20 +576,137 @@ class ThemePanel(Vertical):
     #theme-hints { height: auto; max-height: 4; margin-top: 1; }
     """
 
-    def __init__(self, themes: dict[str, Theme], **kwargs):
+    def __init__(self, themes: dict[str, Theme], path: Path, **kwargs):
         super().__init__(**kwargs)
-        self.themes = themes
+        self._path = path
+        self._themes = {name: theme.dark for name, theme in sorted(themes.items())
+                        if name != "textual-ansi"}
+        self._favorites: set[str] = set()
+        self._removed: list[str] = []
+        self._favorites_only = False
+        self._choices = OptionList(id="theme-list", markup=False, compact=True)
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="theme-heading"):
             yield Static("Темы", id="theme-title")
             yield Button("×", id="theme-close", tooltip="Отменить выбор темы")
+        yield self._choices
+        yield Static("", id="theme-hints")
+
+    def _load_list(self) -> None:
+        self._favorites = set()
+        self._removed = []
+        self._editable = True
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if (not isinstance(data, dict) or type(data.get("version")) is not int
+                    or data["version"] != 1):
+                raise ValueError()
+            for field in ("favorites", "removed"):
+                names = data.get(field)
+                if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                    raise ValueError()
+            removed = list(dict.fromkeys(n for n in data["removed"] if n in self._themes))
+            if len(removed) == len(self._themes):
+                raise ValueError()
+            self._removed = removed
+            self._favorites = self._themes.keys() & data["favorites"]
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            self._editable = False
+            self.notify("Не удалось загрузить список тем. Изменения списка отключены.",
+                        title="Темы", severity="warning")
+
+    def _save_list(self, favorites: set[str], removed: list[str]) -> bool:
+        if not self._editable:
+            self.notify("Список тем недоступен для записи.", title="Темы", severity="warning")
+            return False
+        try:
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_json(self._path, {"version": 1, "favorites": sorted(favorites),
+                                    "removed": removed}, ".theme-list-")
+        except OSError:
+            self.notify("Не удалось сохранить список тем.", title="Темы", severity="error")
+            return False
+        self._favorites, self._removed = favorites, removed
+        return True
+
+    def open_list(self, current: str) -> None:
+        self._load_list()
+        self._favorites_only = False
+        self.display = True
+        self._show_options(current)
+        self._choices.focus()
+
+    def _label(self, name: str) -> str:
+        return "* " + name if name in self._favorites else name
+
+    def _show_options(self, preferred: str, position: int = 0) -> None:
+        available = self._themes.keys() - self._removed
+        if self._favorites_only:
+            favorites = available & self._favorites
+            if favorites:
+                available = favorites
+            else:
+                self._favorites_only = False
+                self.notify("Нет избранных тем. Нажмите f, чтобы добавить.", title="Темы")
+
         options = []
+        names = []
         for dark, title in ((True, "Тёмные"), (False, "Светлые")):
-            options.append(Option(Text(title, style="bold"), disabled=True))
-            options.extend(Option(name, id=name) for name, theme in sorted(self.themes.items())
-                           if theme.dark == dark and name != "textual-ansi")
-        # Like Textual's own ThemeProvider, omit ANSI: it uses the terminal's
-        # palette rather than providing a dark or light color scheme.
-        yield OptionList(*options, id="theme-list", markup=False, compact=True)
-        yield Static("↑↓ выбор · Enter сохранить\nEsc / t / × отменить", id="theme-hints")
+            group = [name for name, is_dark in self._themes.items()
+                     if is_dark == dark and name in available]
+            if group:
+                options.append(Option(Text(title, style="bold"), disabled=True))
+                options.extend(Option(self._label(name), id=name) for name in group)
+                names.extend(group)
+
+        target = preferred if preferred in available else names[min(position, len(names) - 1)]
+        self._choices.set_options(options)
+        self._choices.highlighted = self._choices.get_option_index(target)
+        self.call_after_refresh(self._choices.scroll_to_highlight)
+        self.query_one("#theme-title", Static).update("Избранное" if self._favorites_only else "Темы")
+        toggle = "v Все" if self._favorites_only else "v Фильтр"
+        self.query_one("#theme-hints", Static).update(
+            f"f Избранное  {toggle}\nd Удалить · u Вернуть\nEnter Сохранить\nEsc Отмена")
+
+    def _position(self, name: str) -> int:
+        # Count selectable rows only: deleting the last row of a group removes its heading.
+        return [option.id for option in self._choices.options if option.id].index(name)
+
+    def action_favorite(self) -> None:
+        option = self._choices.highlighted_option
+        if option is None or option.id is None:
+            return
+        name = option.id
+        if self._save_list(self._favorites ^ {name}, self._removed):
+            if self._favorites_only:
+                self._show_options(name, self._position(name))
+            else:
+                self._choices.replace_option_prompt(name, self._label(name))
+
+    def action_filter_favorites(self) -> None:
+        option = self._choices.highlighted_option
+        if option is not None and option.id is not None:
+            self._favorites_only = not self._favorites_only
+            self._show_options(option.id)
+
+    def action_remove_theme(self) -> None:
+        option = self._choices.highlighted_option
+        if option is None or option.id is None:
+            return
+        if len(self._removed) + 1 == len(self._themes):
+            self.notify("Нельзя удалить последнюю тему.", title="Темы", severity="warning")
+            return
+        if self._save_list(self._favorites, [*self._removed, option.id]):
+            self._show_options(option.id, self._position(option.id))
+
+    def action_restore_theme(self) -> None:
+        if not self._removed:
+            self.notify("Нет удалённых тем.", title="Темы")
+            return
+        name = self._removed[-1]
+        if self._save_list(self._favorites, self._removed[:-1]):
+            self._favorites_only = False
+            self._show_options(name)

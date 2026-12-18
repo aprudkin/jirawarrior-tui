@@ -120,6 +120,10 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
     def highlighted(self, app):
         return app.query_one("#theme-list", OptionList).highlighted_option.id
 
+    def theme_rows(self, app):
+        choices = app.query_one("#theme-list", OptionList)
+        return [(option.id, str(option.prompt)) for option in choices.options if not option.disabled]
+
     def screenshot_text(self, app):
         root = ElementTree.fromstring(app.export_screenshot())
         return " ".join("".join(node.text or "" for node in root.iter("{http://www.w3.org/2000/svg}text")).split())
@@ -287,6 +291,107 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.highlighted(app), original)
             self.assertEqual(app.theme, original)
             self.assertIs(app.focused, choices)
+
+    async def test_favorite_keeps_position_and_empty_filter_shows_all_themes(self):
+        async with self.running() as (app, pilot):
+            await pilot.press("t", "home", "down")
+            rows = self.theme_rows(app)
+            name, prompt = rows[1]
+            await pilot.press("v")
+            self.assertEqual(self.theme_rows(app), rows)
+            await pilot.press("f")
+            starred = (name, f"* {prompt}")
+            full = [rows[0], starred, *rows[2:]]
+            self.assertEqual(self.theme_rows(app), full)
+            self.assertEqual(self.highlighted(app), name)
+            self.assertEqual(app.theme, name)
+
+            await pilot.press("v")
+            self.assertEqual(self.theme_rows(app), [starred])
+            await pilot.press("v")
+            self.assertEqual(self.theme_rows(app), full)
+            await pilot.press("v", "f")
+            self.assertEqual(self.theme_rows(app), rows)
+
+    async def test_delete_uses_the_next_theme_or_the_previous_at_the_end(self):
+        async with self.running() as (app, pilot):
+            await pilot.press("t", "home")
+            rows = self.theme_rows(app)
+            await pilot.press("d")
+            self.assertEqual(self.theme_rows(app), rows[1:])
+            self.assertEqual(self.highlighted(app), rows[1][0])
+            self.assertEqual(app.theme, rows[1][0])
+
+            await pilot.press("end", "delete")
+            self.assertEqual(self.theme_rows(app), rows[1:-1])
+            self.assertEqual(self.highlighted(app), rows[-2][0])
+            self.assertEqual(app.theme, rows[-2][0])
+
+            await pilot.press("backspace")
+            self.assertEqual(self.theme_rows(app), rows[1:-2])
+            self.assertEqual(self.highlighted(app), rows[-3][0])
+            self.assertEqual(app.theme, rows[-3][0])
+            await pilot.press("u")
+            self.assertEqual(self.theme_rows(app), rows[1:-1])
+            self.assertEqual(self.highlighted(app), rows[-2][0])
+
+    async def test_hidden_applied_theme_and_favorite_can_be_restored_after_restart(self):
+        applied = "tomorrow"
+        # Noncanonical bytes expose a preference rewrite even if it saves the same theme.
+        preference = b'{"theme":"tomorrow","version":1}\n'
+        self.preference.write_bytes(preference)
+        async with self.running() as (app, pilot):
+            history = self.history()
+            await pilot.press("t")
+            self.assertEqual(self.highlighted(app), applied)
+            rows = self.theme_rows(app)
+            first, prompt = rows[0]
+            assert first is not None
+            await pilot.press("f", "d")
+            await self.select_theme(app, pilot, first)
+            await pilot.press("f", "escape")
+            self.assertEqual(app.theme, applied)
+            self.assertEqual(self.preference.read_bytes(), preference)
+            self.assertEqual({name: data for name, data in self.history().items()
+                              if name != "theme-list.json"}, history)
+
+        async with self.running() as (app, pilot):
+            self.assertEqual(app.theme, applied)
+            await pilot.press("t")
+            self.assertEqual(self.highlighted(app), first)
+            self.assertEqual(app.theme, first)
+            favorite = (first, f"* {prompt}")
+            self.assertEqual(self.theme_rows(app), [favorite, *rows[1:-1]])
+            await pilot.press("v")
+            self.assertEqual(self.theme_rows(app), [favorite])
+            await pilot.press("u")
+            self.assertEqual(self.theme_rows(app), [favorite, *rows[1:-1], (applied, f"* {applied}")])
+            self.assertEqual(self.highlighted(app), applied)
+            self.assertEqual(app.theme, applied)
+            await pilot.press("home", "escape")
+            self.assertEqual(app.theme, applied)
+            self.assertEqual(self.preference.read_bytes(), preference)
+
+    async def test_theme_list_write_failure_leaves_rows_selection_and_undo_intact(self):
+        async with self.running() as (app, pilot):
+            await pilot.press("t", "home")
+            rows = self.theme_rows(app)
+            first, prompt = rows[0]
+            await pilot.press("f", "d")
+            self.assertEqual(self.theme_rows(app), rows[1:])
+            selected = rows[1][0]
+
+            with patch("jira_overview.core.os.replace", side_effect=PermissionError("private path")):
+                for key in ("f", "d", "u"):
+                    with self.subTest(key=key):
+                        await pilot.press(key)
+                        self.assertEqual(self.theme_rows(app), rows[1:])
+                        self.assertEqual(self.highlighted(app), selected)
+                        self.assertEqual(app.theme, selected)
+
+            await pilot.press("u")
+            self.assertEqual(self.theme_rows(app), [(first, f"* {prompt}"), *rows[1:]])
+            self.assertEqual(self.highlighted(app), first)
 
     async def test_navigation_previews_actual_colors_without_jira_or_history_writes(self):
         async with self.running() as (app, pilot):
