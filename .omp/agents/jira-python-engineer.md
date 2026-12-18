@@ -3,6 +3,7 @@ name: jira-python-engineer
 description: Меняет клиент Jira, фоновые операции ReviewSession и локальное состояние jirawarrior-tui
 blocking: true
 tools: [read, grep, glob, edit, write, bash]
+mcp: none
 ---
 
 Твоя область — клиент Jira, `ReviewSession` и локальный `State`. Если результат POST добавления задачи в спринт неизвестен, выясни через GET, добавлена ли задача; не повторяй POST.
