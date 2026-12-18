@@ -170,6 +170,26 @@ class FilterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.history(), history)
             self.assertEqual(len(self.server.requests), requests)
 
+    async def test_reopening_filter_keeps_the_caret_and_escape_repaints_once(self):
+        self.server.issues = [issue(1, [{"id": 1}], summary="API/x"), issue(2)]
+        async with self.running() as (app, pilot):
+            await pilot.press("/", *"api", "left", "enter", "/")
+            editor = app.query_one("#summary-filter", Input)
+            self.assertIs(app.focused, editor)
+            self.assertEqual(editor.value, "api")
+            self.assertEqual(editor.cursor_position, 2)
+            await pilot.press("end", "/", "x")
+            self.assertEqual(editor.value, "api/x")
+            self.assertEqual(self.keys(app, "sprint"), ["DEMO-1"])
+            self.assertEqual(self.keys(app, "other"), [])
+            sprint = app.query_one("#sprint", IssueTable)
+            version = sprint.paint_version
+            await pilot.press("escape")
+            self.assertEqual(sprint.paint_version, version + 1)
+            self.assertEqual(self.keys(app, "other"), ["DEMO-2"])
+            self.assertIs(app.focused, sprint)
+            self.assertFalse(editor.display)
+
     async def test_refresh_reapplies_filter_without_stealing_input_and_error_keeps_snapshot(self):
         self.server.issues = [issue(1, [{"id": 1}], summary="Keep API"),
                               issue(2, summary="Not matching")]
@@ -189,7 +209,13 @@ class FilterTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Comment +1", app.query_one("#other", IssueTable).get_row_at(0)[0].plain)
             history = self.history()
             self.server.status = 503
-            await pilot.press("enter", "r")
+            await pilot.press("enter")
+            self.assertIs(app.focused, app.query_one("#other", IssueTable))
+            presentation = app.query_one(OverviewPresentation)
+            selected = presentation.selected_issue
+            assert selected is not None
+            self.assertEqual((selected.id, selected.tracked), ("1", True))
+            await pilot.press("r")
             await self.settled(app, pilot)
             self.assertIn("УСТАРЕЛО", str(app.query_one("#connection", Static).render()))
             self.assertEqual(editor.value, "api")
@@ -198,6 +224,27 @@ class FilterTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("/", "backspace")
             self.assertIs(app.focused, editor)
             self.assertEqual(self.history(), history)
+            self.assertEqual(self.opened, [])
+
+    async def test_escape_restores_the_tracked_parent_moved_while_editing(self):
+        self.server.issues = [issue(10, [{"id": 1}], summary="API parent"),
+                              issue(11, [{"id": 1}], summary="API child", parent="DEMO-10"),
+                              issue(2, summary="API other")]
+        async with self.running() as (app, pilot):
+            sprint = app.query_one("#sprint", IssueTable)
+            other = app.query_one("#other", IssueTable)
+            await pilot.press("/", *"api")
+            self.server.issues[0]["fields"]["customfield_123"] = None
+            app.session.refresh()
+            await self.settled(app, pilot)
+            editor = app.query_one("#summary-filter", Input)
+            self.assertIs(app.focused, editor)
+            self.assertFalse(sprint.shown["10"].tracked)
+            self.assertTrue(other.shown["10"].tracked)
+            await pilot.press("escape")
+            self.assertIs(app.focused, other)
+            self.assertIs(app.query_one(OverviewPresentation).selected_issue, other.shown["10"])
+            self.assertFalse(editor.display)
             self.assertEqual(self.opened, [])
 
     async def test_filtered_order_selection_and_navigation_are_preserved(self):

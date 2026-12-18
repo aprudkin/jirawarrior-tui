@@ -135,6 +135,41 @@ class PresentationTests(unittest.IsolatedAsyncioTestCase):
             selected = focused.get_row_at(focused.cursor_row)[0].plain.split()[0]
             self.assertEqual(selected, "DEMO-3")
 
+    async def test_selection_follows_the_same_parent_role_across_areas(self):
+        async with PresentationHarness().run_test() as pilot:
+            app = pilot.app
+            presentation = app.query_one(OverviewPresentation)
+            sprint = app.query_one("#sprint", IssueTable)
+            other = app.query_one("#other", IssueTable)
+            children = (review_item(1, sprint=True, parent_key="DEMO-10"),
+                        review_item(2, parent_key="DEMO-10"), review_item(3, new=True))
+            presentation.present((review_item(10, sprint=True), *children))
+            sprint.focus()
+            sprint.move_cursor(row=sprint.get_row_index("10"))
+            presentation.present((review_item(10), *children))
+            await pilot.pause()
+            self.assertFalse(sprint.shown["10"].tracked)
+            self.assertIs(app.focused, other)
+            self.assertIs(presentation.selected_issue, other.shown["10"])
+            self.assertTrue(other.shown["10"].tracked)
+
+            sprint.focus()
+            sprint.move_cursor(row=sprint.get_row_index("10"))
+            await pilot.pause()
+            presentation.suspend_navigation()
+            sidebar = app.query_one("#sidebar", Static)
+            sidebar.focus()
+            presentation.present((review_item(10, sprint=True), *children))
+            await pilot.pause()
+            self.assertIs(app.focused, sidebar)
+            self.assertIsNone(presentation.selected_issue)
+            presentation.resume_navigation()
+            await pilot.pause()
+            self.assertTrue(sprint.shown["10"].tracked)
+            self.assertIs(app.focused, other)
+            self.assertIs(presentation.selected_issue, other.shown["10"])
+            self.assertFalse(other.shown["10"].tracked)
+
     async def test_activation_captures_exact_shown_issue_before_later_repaint(self):
         async with PresentationHarness().run_test() as pilot:
             app = pilot.app
@@ -159,6 +194,38 @@ class PresentationTests(unittest.IsolatedAsyncioTestCase):
             presentation.suspend_navigation()
             app.query_one("#other", IssueTable).action_select_cursor()
             await pilot.pause()
+            self.assertFalse(hasattr(app, "activated"))
+
+    async def test_suspended_navigation_blocks_clicks_and_keyboard_without_losing_selection(self):
+        async with PresentationHarness().run_test() as pilot:
+            app = pilot.app
+            presentation = app.query_one(OverviewPresentation)
+            presentation.present((review_item(1), review_item(2), review_item(3)))
+            table = app.query_one("#other", IssueTable)
+            table.focus()
+            table.move_cursor(row=1)
+            await pilot.pause()
+
+            presentation.suspend_navigation()
+            for action in ("cursor_down", "page_up", "scroll_bottom"):
+                await app.run_action(action, table)
+                self.assertEqual(table._key_at(table.cursor_row), "2")
+            sidebar = app.query_one("#sidebar", Static)
+            sidebar.focus()
+            for control in (False, True):
+                await pilot.click("#other", offset=(3, table.header_height), control=control)
+                self.assertEqual(table._key_at(table.cursor_row), "2")
+                self.assertIs(app.focused, sidebar)
+                self.assertFalse(hasattr(app, "activated"))
+
+            presentation.resume_navigation()
+            await pilot.pause()
+            self.assertIs(app.focused, table)
+            self.assertEqual(table._key_at(table.cursor_row), "2")
+            await pilot.press("down")
+            self.assertEqual(table._key_at(table.cursor_row), "3")
+            await pilot.click("#other", offset=(3, table.header_height))
+            self.assertEqual(table._key_at(table.cursor_row), "1")
             self.assertFalse(hasattr(app, "activated"))
 
     async def test_updated_column_uses_local_date_in_all_views_and_keeps_epics_by_key(self):

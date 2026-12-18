@@ -1,10 +1,11 @@
 """Overview input integration checks; synthetic Jira only."""
+import asyncio
 import unittest
 from unittest.mock import patch
 
 from support.jira import comment, issue
 from support.overview import OverviewCase
-from textual.events import Click, MouseDown, MouseUp
+from textual.events import Click, Key, MouseDown, MouseUp
 from textual.widgets import Static
 
 from jira_overview.app import IssueTable
@@ -162,6 +163,53 @@ class OverviewInputTests(OverviewCase):
             await self.settled(app, pilot)
             self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-3"])
             self.assertNotIn("NEW", self.visible(app))
+
+    async def test_enter_received_before_refresh_cannot_open_replacement_row(self):
+        self.server.issues = [issue(1), issue(2)]
+        async with self.running() as (app, pilot):
+            table = app.query_one("#other", IssueTable)
+            table.focus()
+            await pilot.pause()
+            self.assertEqual(table._key_at(table.cursor_row), "1")
+            entered, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def block_table():
+                entered.set()
+                await release.wait()
+
+            table.call_later(block_table)
+            try:
+                async with asyncio.timeout(3):
+                    await entered.wait()
+                    app.post_message(Key("enter", None))
+                    app.call_later(received.set)
+                    await received.wait()
+                    self.server.issues = [issue(2)]
+                    app.session.refresh()
+                    while app.refreshing:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(table._key_at(table.cursor_row), "2")
+                profile = next(self.state_dir.glob("*.json"))
+                saved = profile.read_bytes()
+            finally:
+                release.set()
+
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [])
+            self.assertEqual(profile.read_bytes(), saved)
+            await pilot.press("enter")
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-2"])
+
+    async def test_ctrl_c_exits_from_the_overview(self):
+        async with self.running() as (app, _):
+            self.assertIsInstance(app.focused, IssueTable)
+            app.post_message(Key("ctrl+c", None))
+            async with asyncio.timeout(3):
+                while app.is_running:
+                    await asyncio.sleep(0.01)
+        self.assertTrue(app.session.view.closed)
+        self.assertEqual(self.opened, [])
 
     async def test_enter_and_control_click_acknowledge(self):
         async with self.running() as (app, pilot):

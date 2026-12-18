@@ -186,6 +186,7 @@ class OverviewLayoutTests(OverviewCase):
             self.assertEqual(sprint.scroll_y, 0)
 
     async def test_sprint_gap_survives_wrapped_heading_and_horizontal_scrollbar(self):
+        self.server.display_name = "Synthetic account for layout"
         self.server.issues[0]["fields"]["summary"] = "Synthetic long task " * 8
         self.server.issues[0]["fields"]["customfield_123"] = [
             {"id": sid} for sid in (1, 2, 4, 5, 6, 7, 8)]
@@ -210,6 +211,24 @@ class OverviewLayoutTests(OverviewCase):
                     await pilot.click(offset=(3, sprint.region.bottom))
                     await self.settled(app, pilot)
                     self.assertEqual(self.opened, [])
+
+            sprint.focus()
+            await pilot.press("/", *"synthetic", "enter", "end")
+            self.assertGreater(sprint.scroll_x, 0)
+            await pilot.press("home")
+            self.assertLess(heading.size.height, 3)
+            self.assertEqual(other_heading.region.y - sprint.region.bottom, 1)
+            self.assertLessEqual(other.region.bottom, 15)
+            for table, key in ((sprint, "DEMO-1"), (other, "DEMO-2")):
+                self.assertTrue(table.show_horizontal_scrollbar)
+                self.assertGreater(table.scrollable_content_region.height, table.header_height)
+                line = "".join(segment.text for segment in table.render_line(table.header_height))
+                self.assertIn(key, line)
+
+            await pilot.press("escape")
+            self.assertEqual(heading.size.height, 3)
+            self.assertEqual(other_heading.region.y - sprint.region.bottom, 1)
+            self.assertEqual(self.opened, [])
 
     async def test_long_sprint_keeps_both_areas_visible_and_independently_scrollable(self):
         self.server.page_size = 100

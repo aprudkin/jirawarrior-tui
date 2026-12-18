@@ -52,6 +52,7 @@ class ReviewSession:
         self._jira, self._state_dir, self._interval = jira, state_dir, interval
         self._browser, self._on_change = browser, on_change
         self._state: State | None = None
+        self._history_lock = asyncio.Lock()
         self._account_changed = False
         self._view = ReviewView()
         self._refresh_task: asyncio.Task | None = None
@@ -261,13 +262,24 @@ class ReviewSession:
         if self._account_changed:
             raise AccountChanged()
 
+    async def _update_history(self, operation, value):
+        # Refresh and browser handoff may finish together. Serialize the entire
+        # read/modify/write, not just replace(), and never unlock a live writer.
+        async with self._history_lock:
+            write = asyncio.create_task(asyncio.to_thread(operation, value))
+            try:
+                return await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await write
+                raise
+
     async def _refresh(self) -> None:
         try:
             snapshot = await self._jira.snapshot(on_identity=self._claim_profile)
             if self._closing:
                 return
             assert self._state is not None  # Claimed after /myself, before the rest of the snapshot.
-            self._state.ingest(snapshot)
+            await self._update_history(self._state.ingest, snapshot)
             if self._closing:
                 return
             updated = datetime.now().astimezone().strftime("%H:%M:%S %Z")
@@ -293,8 +305,19 @@ class ReviewSession:
                 return
             if self._state is None:
                 raise OverviewError("Локальное состояние недоступно; отметки НЕ сохранены.")
-            if self._state.acknowledge(shown):
-                self._replace_view(items=self._items(self._view.snapshot))
+            if shown.tracked and await self._update_history(self._state.acknowledge, shown):
+                if self._closing:
+                    return
+                # A concurrent refresh may have moved, replaced or removed the
+                # row. Recompute only its current markers, not the shown ones.
+                items = self._view.items
+                for index, item in enumerate(items):
+                    if item.issue.id == shown.id and item.issue.tracked:
+                        updated = ReviewItem(item.issue, *self._state.markers(item.issue))
+                        if updated != item:
+                            self._replace_view(items=tuple(updated if i == index else old
+                                                           for i, old in enumerate(items)))
+                        break
         except OverviewError as exc:
             if not self._closing:
                 self._replace_view(open_notice=str(exc))
@@ -337,11 +360,11 @@ class ReviewSession:
     async def _cleanup(self) -> None:
         pending = (self._timer_task, self._refresh_task, self._open_task,
                    self._recovery_task, self._sprint_task)
-        for task in pending:
-            if task is not None and task is not asyncio.current_task():
-                task.cancel()
-        tasks = [task for task in pending
-                 if task is not None and task is not asyncio.current_task()]
+        # The startup fallback can run after Textual's loop has already closed.
+        # Only live tasks still need cancellation and a join before unlocking.
+        tasks = [task for task in pending if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if self._state is not None:

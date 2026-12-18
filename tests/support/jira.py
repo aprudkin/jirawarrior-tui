@@ -18,7 +18,7 @@ def issue(i, sprints=None, comments=None, summary=None, *, epic=False, epic_key=
           updated=None):
     return {"id": str(i), "key": f"DEMO-{i}", "fields": {
         "summary": summary or f"Synthetic task {i}", "status": {"name": "In Progress"},
-        "updated": updated,
+        "assignee": {"key": "me"}, "resolution": None, "updated": updated,
         "issuetype": {"name": "Epic" if epic else "Task", "subtask": bool(parent)},
         "customfield_456": f"Большая работа {i}" if epic else None,
         "customfield_789": epic_key, "parent": {"key": parent} if parent else None,

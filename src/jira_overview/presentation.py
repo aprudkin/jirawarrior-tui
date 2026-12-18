@@ -27,12 +27,15 @@ class IssueActivated(Message):
 class IssueTable(DataTable):
     """Table navigation; its containing presentation owns shown issues."""
 
+    def _overview(self) -> OverviewPresentation | None:
+        return next((ancestor for ancestor in self.ancestors
+                     if isinstance(ancestor, OverviewPresentation)), None)
+
     def post_message(self, message: Message) -> bool:
         if isinstance(message, DataTable.RowSelected):
             key = message.row_key.value
             shown = self.shown.get(key) if key is not None else None
-            presentation = next((ancestor for ancestor in self.ancestors
-                                if isinstance(ancestor, OverviewPresentation)), None)
+            presentation = self._overview()
             if (shown is not None and presentation is not None
                     and not presentation.navigation_suspended):
                 return self.post_message(IssueActivated(shown))
@@ -54,8 +57,12 @@ class IssueTable(DataTable):
         # Textual hit-tests MouseDown and Click separately, including cell padding.
         return style + Style.from_meta({"issue_target": (self.paint_version, self._key_at(row_index))})
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        return self.can_focus and super().check_action(action, parameters)
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
-        self._pressed_target = event.style.meta.get("issue_target") if event.button == 1 else None
+        self._pressed_target = (event.style.meta.get("issue_target")
+                                if self.can_focus and event.button == 1 else None)
 
     async def _on_click(self, event: events.Click) -> None:
         # Selection is not activation: only Ctrl+left-click opens an issue.
@@ -63,7 +70,8 @@ class IssueTable(DataTable):
         event.prevent_default()
         meta = event.style.meta
         pressed, self._pressed_target = self._pressed_target, None
-        if (event.button != 1 or pressed is None or pressed != meta.get("issue_target")
+        if (not self.can_focus or event.button != 1 or pressed is None
+                or pressed != meta.get("issue_target")
                 or "row" not in meta or "column" not in meta):
             return
         coordinate = Coordinate(meta["row"], meta["column"])
@@ -75,10 +83,12 @@ class IssueTable(DataTable):
             self.action_select_cursor()
 
     def on_resize(self):
-        presentation = next((ancestor for ancestor in self.ancestors
-                            if isinstance(ancestor, OverviewPresentation)), None)
-        if self.id == "sprint" and presentation is not None:
+        presentation = self._overview()
+        if presentation is not None and self.id != "epic":
             self.call_after_refresh(presentation.fit_sprint_area)
+
+    def _cursor_issue(self) -> Issue | None:
+        return self.shown[self._key_at(self.cursor_row)] if self.row_count else None
 
     def _key_at(self, row: int) -> str:
         key = self.coordinate_to_cell_key(Coordinate(row, 0)).row_key.value
@@ -124,7 +134,7 @@ class SummaryFilterInput(Input):
 class OverviewPresentation(Vertical):
     """Render successful review items and own mode, selection, and focus policy."""
 
-    BINDINGS = [Binding("/", "focus_filter", "Фильтр"),
+    BINDINGS = [Binding("/", "focus_filter", "Фильтр", priority=True),
                 Binding("escape", "clear_filter", "Очистить фильтр", show=False)]
     DEFAULT_CSS = """
     OverviewPresentation { height: 1fr; }
@@ -144,10 +154,11 @@ class OverviewPresentation(Vertical):
         self._suspended = False
         self._filter_query = ""
         self._filter_table: IssueTable | None = None
+        self._filter_selection: Issue | None = None
 
     def compose(self) -> ComposeResult:
         yield SummaryFilterInput(placeholder="Название · Enter — к задачам · Esc — очистить",
-                                 id="summary-filter")
+                                 id="summary-filter", select_on_focus=False)
         with Vertical(id="areas"):
             for area, title in (("sprint", "Текущий спринт"), ("other", "Остальные мои задачи"),
                                 ("epic", "Эпики")):
@@ -157,49 +168,57 @@ class OverviewPresentation(Vertical):
                     yield IssueTable(id=area)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool:
+        if action == "focus_filter":
+            return not self._suspended and isinstance(self.app.focused, IssueTable)
         if action == "clear_filter":
             return not self._suspended and self.query_one("#summary-filter", Input).display
         return not self._suspended
 
     def action_focus_filter(self) -> None:
         editor = self.query_one("#summary-filter", Input)
-        if isinstance(self.app.focused, IssueTable):
-            self._filter_table = self.app.focused
+        focused = self.app.focused
+        if isinstance(focused, IssueTable):
+            self._filter_table = focused
+            self._filter_selection = focused._cursor_issue()
         editor.display = True
-        editor.focus()
+        # The next character can arrive in the same terminal read as "/".
+        # Widget.focus() defers this and would let "a" reach the sprint action.
+        self.screen.set_focus(editor)
         self.call_after_refresh(self.fit_sprint_area)
 
     @on(Input.Changed, "#summary-filter")
     def filter_changed(self, event: Input.Changed) -> None:
-        self._filter_query = event.value.casefold()
-        self._paint(None)
+        if event.value != self._filter_query:
+            self._filter_query = event.value
+            self._paint(follow_focus=True)
 
     @on(Input.Submitted, "#summary-filter")
     def finish_filter(self, event: Input.Submitted) -> None:
         event.stop()
-        self._focus_tasks()
+        if not self._suspended:
+            self._focus_tasks(self._filter_selection, self._filter_table)
 
     def action_clear_filter(self) -> None:
         editor = self.query_one("#summary-filter", Input)
+        focused = self.app.focused
+        if isinstance(focused, IssueTable):
+            selected, preferred = focused._cursor_issue(), focused
+        else:
+            selected, preferred = self._filter_selection, self._filter_table
         editor.value = ""
         editor.display = False
-        self._filter_query = ""
-        self._paint(None)
-        self._focus_tasks()
-
-    def _focus_tasks(self) -> None:
-        target = self._preferred_table(None, self._filter_table, fallback=True)
-        assert target is not None
-        target.focus()
-        self.call_after_refresh(self.fit_sprint_area)
+        if self._filter_query:
+            self._filter_query = ""
+            self._paint()
+        self._focus_tasks(selected, preferred)
 
     @property
     def selected_issue(self) -> Issue | None:
         """The immutable shown row under the cursor, only while tables own focus."""
         table = self.app.focused
-        if self._suspended or not isinstance(table, IssueTable) or not table.row_count:
+        if self._suspended or not isinstance(table, IssueTable):
             return None
-        return table.shown.get(table._key_at(table.cursor_row))
+        return table._cursor_issue()
 
     @property
     def navigation_suspended(self) -> bool:
@@ -212,31 +231,28 @@ class OverviewPresentation(Vertical):
             return
         if self._items == items:
             return
-        selected = self._selected_key()
         self._items = items
-        self._paint(selected)
+        self._paint(follow_focus=True)
 
     def toggle_epics(self) -> None:
         if self._suspended:
             return
-        selected = self._selected_key()
+        selected = self.selected_issue
         self.epic_mode = not self.epic_mode
         for area in ("sprint", "other", "epic"):
             self.query_one(f"#{area}-area").display = (area == "epic") == self.epic_mode
-        self._paint(selected)
-        target = self._preferred_table(selected, fallback=True)
-        assert target is not None
-        target.focus()
-        self.call_after_refresh(self.fit_sprint_area)
+        self._paint()
+        self._focus_tasks(selected, allow_role_change=True)
 
     def suspend_navigation(self) -> None:
         if self._suspended:
             return
         self._suspend_focus = self.app.focused
-        self._suspend_selected = self._selected_key()
+        self._suspend_selected = self.selected_issue
         self._suspended = True
         for table in self.query(IssueTable):
             table.can_focus = False
+            table._pressed_target = None
         self.query_one("#summary-filter", Input).can_focus = False
 
     def resume_navigation(self) -> None:
@@ -248,53 +264,56 @@ class OverviewPresentation(Vertical):
             table.can_focus = True
         self.query_one("#summary-filter", Input).can_focus = True
         if isinstance(target, IssueTable):
-            target = self._preferred_table(selected, target, fallback=True)
-            if target is not None and selected is not None:
-                self._move_to(target, selected)
-        if target is not None:
+            self._focus_tasks(selected, target)
+        elif target is not None:
             target.focus()
+            self.call_after_refresh(self.fit_sprint_area)
         self._suspend_selected = None
         self._suspend_focus = None
-        self.call_after_refresh(self.fit_sprint_area)
 
     def _visible_tables(self) -> list[IssueTable]:
         return ([self.query_one("#epic", IssueTable)] if self.epic_mode else
                 [self.query_one("#sprint", IssueTable), self.query_one("#other", IssueTable)])
 
-    def _preferred_table(self, selected: str | None, preferred=None, *,
-                         fallback: bool = False) -> IssueTable | None:
-        tables = self._visible_tables()
-        candidates = [table for table in tables if selected in table.shown]
-        if preferred in candidates:
-            return preferred
-        if candidates and selected is not None:
-            return next((table for table in candidates if table.shown[selected].tracked), candidates[0])
-        if fallback:
-            return (preferred if preferred in tables and preferred.row_count else
-                    next((table for table in tables if table.row_count), tables[0]))
-        return None
-
-    def _selected_key(self) -> str | None:
-        focused = self.app.focused
-        if isinstance(focused, IssueTable) and focused.row_count:
-            key = focused._key_at(focused.cursor_row)
-            if key in focused.shown:
-                return key
-        if self._suspended:
-            return self._suspend_selected
-        return None
-
     @staticmethod
-    def _move_to(table: IssueTable, key: str) -> None:
-        if key in table.shown:
-            table.move_cursor(row=table.get_row_index(key))
+    def _matches(table: IssueTable, selected: Issue) -> bool:
+        row = table.shown.get(selected.id)
+        return row is not None and row.tracked == selected.tracked
+
+    def _restore_selection(self, tables: list[IssueTable], selected: Issue | None,
+                           preferred: IssueTable | None, *,
+                           allow_role_change: bool = False) -> IssueTable | None:
+        if selected is None:
+            return None
+        if preferred is not None and preferred in tables and self._matches(preferred, selected):
+            target = preferred
+        else:
+            target = next((table for table in tables if self._matches(table, selected)), None)
+        if target is None and allow_role_change:
+            # Switching to/from epics can give the same issue a different role.
+            target = next((table for table in tables if selected.id in table.shown), None)
+        if target is not None:
+            target.move_cursor(row=target.get_row_index(selected.id))
+        return target
+
+    def _focus_tasks(self, selected: Issue | None, preferred: IssueTable | None = None, *,
+                     allow_role_change: bool = False) -> None:
+        tables = self._visible_tables()
+        target = self._restore_selection(tables, selected, preferred,
+                                         allow_role_change=allow_role_change)
+        if target is None:
+            target = (preferred if preferred is not None and preferred in tables
+                      and preferred.row_count else
+                      next((table for table in tables if table.row_count), tables[0]))
+        target.focus()
+        self.call_after_refresh(self.fit_sprint_area)
 
     def on_mount(self) -> None:
         for table in self.query(IssueTable):
             table.add_columns(*_COLUMN_LABELS)
         self.query_one("#sprint", IssueTable).focus()
         if self._items is not None:
-            self._paint(None)
+            self._paint()
 
     def on_resize(self) -> None:
         self.call_after_refresh(self.fit_sprint_area)
@@ -302,33 +321,46 @@ class OverviewPresentation(Vertical):
     def fit_sprint_area(self) -> None:
         if not self.is_running or self.epic_mode:
             return
-        table = self.query_one("#sprint", IssueTable)
-        heading = self.query_one("#sprint-heading", Static)
-        other = self.query_one("#other", IssueTable)
+        size = self.query_one("#areas", Vertical).size
+        if not size.width:
+            return
+        sprint, other = self._visible_tables()
+        sprint_heading = self.query_one("#sprint-heading", Static)
         other_heading = self.query_one("#other-heading", Static)
-        available = max(0, self.query_one("#areas", Vertical).size.height - 1)
-        minimum = (heading.size.height + table.header_height + min(1, table.row_count) +
-                   table.scrollbar_size_horizontal)
-        # Prefer half the space for a long sprint, but allow a wrapped heading
-        # plus one issue and reserve at least one visible issue in the other area.
-        other_minimum = max(4, other_heading.size.height + other.header_height +
-                            min(1, other.row_count) + other.scrollbar_size_horizontal)
+        viewport = self.screen.size
+        # Measure the natural wrapped heights, not the heights capped on the
+        # previous fit, so headings can grow again when space becomes available.
+        sprint_natural = min(3, sprint_heading.get_content_height(size, viewport, size.width))
+        other_natural = min(3, other_heading.get_content_height(size, viewport, size.width))
+        available = max(0, size.height - 1)  # Keep the gap between the areas.
+        sprint_min = sprint.header_height + min(1, sprint.row_count) + sprint.scrollbar_size_horizontal
+        other_min = other.header_height + min(1, other.row_count) + other.scrollbar_size_horizontal
+        other_minimum = max(4, other_min + other_natural)
+        sprint_lines = min(sprint_natural, max(1, available - sprint_min - other_minimum))
+        other_lines = min(other_natural, max(1, available - sprint_min - sprint_lines - other_min))
+        sprint_heading.styles.max_height = sprint_lines if sprint_lines < sprint_natural else None
+        other_heading.styles.max_height = other_lines if other_lines < other_natural else None
+        # Prefer half the space for a long sprint, with space for at least one
+        # row in each nonempty area before allocating any extra sprint rows.
         self.query_one("#sprint-area", Vertical).styles.height = min(
-            heading.size.height + table.virtual_size.height + table.scrollbar_size_horizontal,
-            max(available // 2, minimum), max(0, available - other_minimum))
+            sprint_lines + sprint.header_height + sprint.row_count + sprint.scrollbar_size_horizontal,
+            max(available // 2, sprint_lines + sprint_min),
+            max(0, available - max(4, other_lines + other_min)))
 
-    def _paint(self, selected: str | None) -> None:
+    def _paint(self, *, follow_focus: bool = False) -> None:
         if self._items is None:
             return
-        if selected is None:
-            selected = self._selected_key()
+        focused = self.app.focused
+        preferred = (focused if follow_focus and not self._suspended
+                     and isinstance(focused, IssueTable) else None)
+        selected = preferred._cursor_issue() if preferred is not None else None
         plan = build_plan(self._items, epic_mode=self.epic_mode, query=self._filter_query)
         for table in self.query(IssueTable):
             table.paint_version += 1  # Invalidate queued clicks, even on a now-hidden table.
         for planned in plan.tables:
             table = self.query_one("#" + planned.area, IssueTable)
             old_row = table.cursor_row
-            old_key = table._key_at(old_row) if table.row_count else None
+            old_issue = table._cursor_issue()
             table.clear(columns=True)
             for label, width in zip(_COLUMN_LABELS, plan.column_widths, strict=True):
                 table.add_column(label, width=width)
@@ -336,12 +368,12 @@ class OverviewPresentation(Vertical):
             self.query_one(f"#{planned.area}-heading", Static).update(planned.heading)
             for issue, cells in planned.rows:
                 table.add_row(*cells, key=issue.id)
-            target = selected if selected in table.shown else old_key
-            if target is not None and target in table.shown:
-                table.move_cursor(row=table.get_row_index(target))
-            else:
-                table._move_issue_cursor(old_row)
-        focus_target = self._preferred_table(selected, self.app.focused)
-        if not self._suspended and focus_target is not None:
-            focus_target.focus()
+            if old_issue is not None and self._matches(table, old_issue):
+                table.move_cursor(row=table.get_row_index(old_issue.id))
+            elif table.row_count:
+                table.move_cursor(row=old_row)
+        if preferred is not None and selected is not None and not self._matches(preferred, selected):
+            target = self._restore_selection(self._visible_tables(), selected, None)
+            if target is not None:
+                target.focus()
         self.call_after_refresh(self.fit_sprint_area)

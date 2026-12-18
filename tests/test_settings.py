@@ -244,7 +244,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             schedule = app.session.view.next_refresh_at
             await pilot.press("s", "enter")
             app.query_one("#refresh-minutes", Input).value = "5"
-            with patch("jira_overview.settings.os.replace", side_effect=PermissionError("private path")):
+            with patch("jira_overview.core.os.replace", side_effect=PermissionError("private path")):
                 await pilot.press("enter")
             self.assertTrue(app.query_one("#settings").display)
             self.assertEqual(app.session.interval, 120)

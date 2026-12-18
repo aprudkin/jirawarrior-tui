@@ -126,6 +126,25 @@ class OverviewApiTests(OverviewCase):
             queries = [p for _, path, p, _ in self.server.requests if path.endswith("/search")]
             self.assertTrue(all(new in queries[0]["fields"][0] for new in renames.values()))
 
+    async def test_conflicting_subtask_epic_rejects_refresh_before_history_or_paint(self):
+        self.server.issues = [issue(1, epic_key="DEMO-100"), issue(100, epic=True), issue(200, epic=True)]
+        async with self.running() as (app, pilot):
+            await pilot.press("e")
+            snapshot = app.snapshot
+            rows = self.rows(app, "epic")
+            history = next(self.state_dir.glob("*.json"))
+            saved = history.read_bytes()
+            self.server.issues.append(issue(2, parent="DEMO-1", epic_key="DEMO-200"))
+            await self.refresh(app, pilot)
+            self.assertIs(app.snapshot, snapshot)
+            self.assertIn("УСТАРЕЛО", self.status(app))
+            self.assertEqual(self.rows(app, "epic"), rows)
+            self.assertEqual(history.read_bytes(), saved)
+            self.server.issues[-1]["fields"]["customfield_789"] = "DEMO-100"
+            await self.refresh(app, pilot)
+            self.assertNotIn("УСТАРЕЛО", self.status(app))
+            self.assertEqual(sum("DEMO-2 " in row[0] for row in self.rows(app, "epic")), 1)
+
     async def test_epic_metadata_ambiguity_and_parent_cycles_are_safe_errors(self):
         self.epic_fixture()
         self.server.fields.append(self.server.fields[-1])

@@ -12,7 +12,8 @@ import re
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -48,12 +49,42 @@ def plain(value: str) -> str:
     return "".join(c if not unicodedata.category(c).startswith("C") else " " for c in value)
 
 
+_IDENTITY_FIELDS = ("accountId", "key", "name")
+
+
 def identity(user: object) -> str:
     if isinstance(user, dict):
-        for field in ("accountId", "key", "name"):
+        for field in _IDENTITY_FIELDS:
             if isinstance(user.get(field), str) and user[field]:
                 return field + ":" + user[field]
     raise OverviewError("Неполная идентичность пользователя Jira.")
+
+
+def _own_comment(me: dict, author: dict) -> bool:
+    # The author may expose fewer identifiers than /myself. A stronger shared
+    # identifier wins even when display/login names have been reused.
+    for field in _IDENTITY_FIELDS:
+        if (isinstance(me.get(field), str) and me[field]
+                and isinstance(author.get(field), str) and author[field]):
+            return me[field] == author[field]
+    raise OverviewError("Не удалось сопоставить автора комментария с пользователем Jira.")
+
+
+async def _load_bounded(keys: Collection[str], load: Callable[[str], Awaitable[None]]) -> None:
+    pending = iter(keys)
+
+    async def worker():
+        for key in pending:
+            await load(key)
+
+    tasks = [asyncio.create_task(worker()) for _ in range(min(4, len(keys)))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        # No reads may outlive a failed or cancelled snapshot.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def required_text(obj: dict, key: str) -> str:
@@ -154,7 +185,7 @@ class Jira:
             timeout=httpx.Timeout(15.0), follow_redirects=False,
         )
         self.retry_at = 0.0
-        self._unverified_sprint_issue: Issue | None = None
+        self._unverified_sprint_issue: tuple[str, str] | None = None
 
     async def close(self):
         await self.client.aclose()
@@ -197,15 +228,16 @@ class Jira:
         except (ValueError, UnicodeError):
             raise OverviewError("Jira вернула некорректный JSON; обновление отклонено.") from None
 
-    async def pages(self, path: str, field: str, params: dict | None = None) -> list[dict]:
-        result, seen, total = [], set(), None
+    async def pages(self, path: str, field: str, params: dict | None = None) -> AsyncIterator[dict]:
+        seen: set[str] = set()
+        total = None
         while True:
-            page = await self.get(path, {**(params or {}), "startAt": len(result), "maxResults": 100})
+            page = await self.get(path, {**(params or {}), "startAt": len(seen), "maxResults": 100})
             try:
                 items = page[field]
                 count = page["total"]
                 if (type(count) is not int or count < 0 or type(page["startAt"]) is not int
-                        or page["startAt"] != len(result) or not isinstance(items, list)
+                        or page["startAt"] != len(seen) or not isinstance(items, list)
                         or (total is not None and total != count)):
                     raise ValueError()
                 total = count
@@ -214,13 +246,15 @@ class Jira:
                     if item_id in seen:
                         raise ValueError()
                     seen.add(item_id)
-                if len(result) + len(items) > total or (not items and len(result) < total):
+                if len(seen) > total or (not items and len(seen) < total):
                     raise ValueError()
-                result.extend(items)
-                if len(result) == total:
-                    return result
             except (KeyError, TypeError, ValueError):
                 raise OverviewError("Неполная или изменившаяся пагинация Jira; повторите обновление.") from None
+            for item in items:
+                yield item
+            if len(seen) == total:
+                return
+            del page, items
 
     async def snapshot(self, *, on_identity: Callable[[str], None] | None = None) -> Snapshot:
         """Load a full snapshot; a session can claim its profile as soon as /myself returns."""
@@ -254,12 +288,8 @@ class Jira:
             on_identity(user_id)
         sprint_field, epic_name_field, epic_link_field = await self._software_fields()
         context_fields = "summary,status,parent,updated," + epic_name_field + "," + epic_link_field
-        raw = await self.pages("/rest/api/2/search", "issues", {
-            "jql": 'assignee = currentUser() AND resolution = Unresolved ORDER BY key ASC',
-            "fields": context_fields + "," + sprint_field,
-        })
         by_key: dict[str, dict] = {}
-        ids: dict[str, str] = {}
+        ids: set[str] = set()
 
         def checked_key(value):
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-\d+", value):
@@ -272,15 +302,18 @@ class Jira:
             if (not iid.isdigit() or key in by_key or iid in ids
                     or not isinstance(item["fields"], dict)):
                 raise ValueError()
-            by_key[key], ids[iid] = item, key
-            return item
+            by_key[key] = item
+            ids.add(iid)
 
-        for item in raw:
+        async for item in self.pages("/rest/api/2/search", "issues", {
+            "jql": 'assignee = currentUser() AND resolution = Unresolved ORDER BY key ASC',
+            "fields": context_fields + "," + sprint_field,
+        }):
             cache(item)
         # Filter only after full pagination; excluded tasks must not load related
         # data or comments, or enter local observation. Keep them cached in case
         # a remaining task needs one as its contextual parent/epic.
-        raw = [item for item in raw
+        raw = [item for item in by_key.values()
                if required_text(item["fields"]["status"], "name").casefold() != "verifying"]
 
         def is_epic(item):
@@ -291,75 +324,73 @@ class Jira:
                 raise ValueError()
             return name is not None
 
-        async def related(key):
-            key = checked_key(key)
-            if key not in by_key:
-                item = await self.get("/rest/api/2/issue/" + quote(key, safe=""),
-                                      {"fields": context_fields})
-                if item["key"] != key:
-                    raise ValueError()
-                cache(item)
-            return by_key[key]
+        async def load_related(key: str):
+            item = await self.get("/rest/api/2/issue/" + quote(key, safe=""),
+                                  {"fields": context_fields})
+            if item["key"] != key:
+                raise ValueError()
+            cache(item)
 
-        async def parent_epic(item):
-            visited = set()
-            while True:
-                key = item["key"]
-                if key in visited:
-                    raise ValueError()
-                visited.add(key)
-                if is_epic(item):
-                    return key
-                data = item["fields"]
-                link = data.get(epic_link_field)
-                if link is not None:
-                    link = checked_key(link)
-                    if link in visited or not is_epic(await related(link)):
-                        raise ValueError()
-                    return link
-                parent = data.get("parent")
-                if parent is None:
-                    return None
-                item = await related(required_text(parent, "key"))
-
-        parents: dict[str, str] = {}
+        parents = {}
         for item in raw:
             parent = item["fields"].get("parent")
             if parent is not None:
-                parent_item = await related(required_text(parent, "key"))
-                parents[item["key"]] = parent_item["key"]
-        memberships: dict[str, str | None] = {
-            item["key"]: None if is_epic(item) else await parent_epic(item) for item in raw}
-        # Retain intermediate parents as well as epics, using the same per-cycle
-        # cache. Context has no comments, sprint memberships or local observation.
-        for key in set(parents.values()) - memberships.keys():
-            memberships[key] = None if is_epic(by_key[key]) else await parent_epic(by_key[key])
-        comments_by_id = await self._load_comments([item["id"] for item in raw], user_id)
+                parents[item["key"]] = checked_key(required_text(parent, "key"))
+        parent_keys = set(parents.values())
+        await _load_bounded(parent_keys - by_key.keys(), load_related)
+
+        def epic_link(item):
+            link = item["fields"].get(epic_link_field)
+            return checked_key(link) if link is not None else None
+
+        # A subtask belongs to its parent's epic, not a second family. Validate
+        # this before accepting the snapshot or touching local history.
+        own_keys = {item["key"] for item in raw}
+        memberships = {}
+        for key in own_keys | parent_keys:
+            item = by_key[key]
+            if key in parent_keys and item["fields"].get("parent") is not None:
+                raise ValueError()
+            if key not in parents:
+                memberships[key] = None if is_epic(item) else epic_link(item)
+        for key, parent in parents.items():
+            inherited = parent if is_epic(by_key[parent]) else memberships[parent]
+            link = epic_link(by_key[key])
+            if is_epic(by_key[key]) or (link is not None and link != inherited):
+                raise ValueError()
+            memberships[key] = inherited
+
+        epic_keys = {key for key in memberships.values() if key is not None}
+        await _load_bounded(epic_keys - by_key.keys(), load_related)
+        if any(not is_epic(by_key[key]) for key in epic_keys):
+            raise ValueError()
+
+        sprint_ids = {item["id"]: _sprint_ids(item["fields"][sprint_field]) for item in raw}
         sprint_cache: dict[str, tuple[str, str]] = {}
+
+        async def load_sprint(sid: str):
+            sprint_cache[sid] = await self._sprint_state(sid)
+
+        await _load_bounded({sid for values in sprint_ids.values() for sid in values}, load_sprint)
+        comments_by_id = await self._load_comments(sprint_ids.keys(), me)
         active_sprints: dict[str, Sprint] = {}
         issues = []
         for item in raw:
             data = item["fields"]
             sprints = []
-            for sid in _sprint_ids(data[sprint_field]):
-                if sid not in sprint_cache:
-                    sprint_cache[sid] = await self._sprint_state(sid)
+            issue_id, key = item["id"], item["key"]
+            for sid in sprint_ids[issue_id]:
                 state, sprint_name = sprint_cache[sid]
                 if state == "active":
                     active_sprints[sid] = Sprint(sid, sprint_name)
                     sprints.append(sprint_name + " (#" + sid + ")")
-            issue_id = required_text(item, "id")
-            key = required_text(item, "key")
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-\d+", key) or not issue_id.isdigit():
-                raise ValueError()
             all_ids, foreign_ids = comments_by_id[issue_id]
             issues.append(Issue(issue_id, key, plain(required_text(data, "summary")),
                                 plain(required_text(data["status"], "name")),
                                 tuple(sorted(set(sprints))), all_ids, foreign_ids,
                                 is_epic(item), memberships[key], updated=_updated_at(data.get("updated")),
                                 is_subtask=key in parents, parent_key=parents.get(key)))
-        own_keys = {item["key"] for item in raw}
-        context_keys = set(parents.values()) | {key for key in memberships.values() if key is not None}
+        context_keys = parent_keys | epic_keys
         for key in sorted(context_keys - own_keys):
             item = by_key[key]
             data = item["fields"]
@@ -373,42 +404,32 @@ class Jira:
                         tuple(sorted(issues, key=lambda i: i.key)),
                         tuple(active_sprints[sid] for sid in sorted(active_sprints)))
 
-    async def _load_comments(self, issue_ids: list[str], user_id: str
+    async def _load_comments(self, issue_ids: Collection[str], me: dict
                              ) -> dict[str, tuple[frozenset[str], frozenset[str]]]:
-        pending = iter(issue_ids)
         result = {}
 
-        async def load():
-            for issue_id in pending:
-                comments = await self.pages(
-                    "/rest/api/2/issue/" + quote(issue_id, safe="") + "/comment", "comments")
-                all_ids, foreign_ids = set(), set()
-                for comment in comments:
-                    cid = required_text(comment, "id")
-                    required_text(comment, "created")
-                    author = identity(comment["author"])
-                    all_ids.add(cid)
-                    if author != user_id:
-                        foreign_ids.add(cid)
-                result[issue_id] = frozenset(all_ids), frozenset(foreign_ids)
+        async def load(issue_id: str):
+            all_ids, foreign_ids = set(), set()
+            path = "/rest/api/2/issue/" + quote(issue_id, safe="") + "/comment"
+            async for comment in self.pages(path, "comments"):
+                cid = comment["id"]  # Already validated and deduplicated by pages().
+                required_text(comment, "created")
+                all_ids.add(cid)
+                if not _own_comment(me, comment["author"]):
+                    foreign_ids.add(cid)
+            result[issue_id] = frozenset(all_ids), frozenset(foreign_ids)
 
-        tasks = [asyncio.create_task(load()) for _ in range(min(4, len(issue_ids)))]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            # No reads may outlive a failed or cancelled snapshot.
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await _load_bounded(issue_ids, load)
         return result
 
-    async def _sprint_issue_state(self, issue: Issue) -> list[tuple[str, str]]:
+    async def _sprint_issue_state(self, issue: Issue, expected_user: str) -> list[tuple[str, str]]:
         # The standard custom field includes ALL active/future memberships,
         # unlike Agile's single `sprint` object. Never infer backlog from absence.
         try:
             sprint_field, epic_field, _ = await self._software_fields()
             data = await self.get("/rest/api/2/issue/" + quote(issue.id, safe=""),
-                                  {"fields": f"{sprint_field},{epic_field},issuetype,parent"})
+                                  {"fields": f"{sprint_field},{epic_field},issuetype,parent,"
+                                             "assignee,resolution,status"})
             if data["id"] != issue.id or data["key"] != issue.key:
                 raise ValueError()
             fields = data["fields"]
@@ -420,7 +441,26 @@ class Jira:
             for sid in _sprint_ids(fields[sprint_field]):
                 state, _ = await self._sprint_state(sid)
                 memberships.append((sid, state))
+            # Check the actor after all potentially slow metadata reads, just
+            # before POST. An account change must also block future attempts.
+            if identity(await self.get("/rest/api/2/myself")) != expected_user:
+                raise AccountChanged()
+            if (identity(fields["assignee"]) != expected_user or fields["resolution"] is not None
+                    or required_text(fields["status"], "name").casefold() == "verifying"):
+                raise OverviewError("Задача больше не входит в область обзора.")
             return memberships
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise OverviewError("Jira вернула неполные сведения о выбранной задаче или спринтах.") from None
+
+    async def _verify_membership(self, issue_id: str, sprint_id: str) -> bool:
+        # A move, reassignment, or type change does not change the issue's ID.
+        try:
+            sprint_field, _, _ = await self._software_fields()
+            data = await self.get("/rest/api/2/issue/" + quote(issue_id, safe=""),
+                                  {"fields": sprint_field})
+            if data["id"] != issue_id:
+                raise ValueError()
+            return sprint_id in _sprint_ids(data["fields"][sprint_field])
         except (KeyError, TypeError, ValueError, AttributeError):
             raise OverviewError("Jira вернула неполные сведения о выбранной задаче или спринтах.") from None
 
@@ -448,57 +488,78 @@ class Jira:
             raise OverviewError("Выбранную задачу или спринт нельзя добавить.")
         if self._unverified_sprint_issue is not None:
             try:
-                await self._sprint_issue_state(self._unverified_sprint_issue)
+                await self._verify_membership(*self._unverified_sprint_issue)
             except OverviewError:
                 raise OverviewError("Исход предыдущего добавления неизвестен; новая запись не отправлена.") from None
             self._unverified_sprint_issue = None
         state, name = await self._sprint_state(target.id)
         if state != "active" or name != target.name:
             raise OverviewError("Целевой спринт больше не активен или изменился.")
-        memberships = await self._sprint_issue_state(shown)
+        memberships = await self._sprint_issue_state(shown, expected_user)
         if (target.id, "active") in memberships:
             return False
-        for sprint_id, membership_state in memberships:
+        for _, membership_state in memberships:
             if membership_state in ("active", "future"):
                 raise OverviewError("Задача уже находится в другом активном или будущем спринте.")
-        if identity(await self.get("/rest/api/2/myself")) != expected_user:
-            raise AccountChanged()
         try:
             if time.monotonic() < self.retry_at:
                 raise RateLimited(self.retry_at - time.monotonic())
             # Keep uncertainty even if cancellation interrupts the request/readback.
             # ReviewSession serializes callers; never silently replay this POST.
-            self._unverified_sprint_issue = shown
+            self._unverified_sprint_issue = (shown.id, target.id)
             response = await self.client.post(
                 self.url + "/rest/agile/1.0/sprint/" + quote(target.id, safe="") + "/issue",
                 json={"issues": [shown.id]},
             )
         except httpx.HTTPError:
             response = None
-        if (response is not None and response.status_code < 500
-                and response.status_code not in (200, 204)):
+        if response is not None and response.status_code < 500 and not response.is_success:
             self._unverified_sprint_issue = None
-        if response is not None and response.status_code == 401:
-            raise OverviewError("Авторизация истекла или токен неверен (401).")
-        if response is not None and response.status_code == 403:
-            raise OverviewError("Недостаточно прав Jira (403).")
-        if response is not None and response.status_code == 429:
-            self._rate_limit(response)
-        if response is not None and 300 <= response.status_code < 400:
-            raise OverviewError("Перенаправление Jira отклонено; проверьте адрес конфигурации.")
-        if response is not None and response.status_code not in (204, 200) and response.status_code < 500:
-            raise OverviewError(f"Ошибка Jira HTTP {response.status_code}; результат операции не подтверждён.")
+            code = response.status_code
+            if code == 401:
+                raise OverviewError("Авторизация истекла или токен неверен (401).")
+            if code == 403:
+                raise OverviewError("Недостаточно прав Jira (403).")
+            if code == 429:
+                self._rate_limit(response)
+            if 300 <= code < 400:
+                raise OverviewError("Перенаправление Jira отклонено; проверьте адрес конфигурации.")
+            raise OverviewError(f"Ошибка Jira HTTP {code}; результат операции не подтверждён.")
         try:
-            after = await self._sprint_issue_state(shown)
-        except (OverviewError, RateLimited):
+            added = await self._verify_membership(shown.id, target.id)
+        except OverviewError:
             raise OverviewError("Результат добавления неизвестен; обновите задачу перед повтором.") from None
         self._unverified_sprint_issue = None
-        if (target.id, "active") in after:
+        if added:
             return True
         raise OverviewError("Jira не подтвердила добавление; проверьте задачу перед повтором.")
 
     def browser_url(self, issue: Issue) -> str:
         return self.url + "/browse/" + quote(issue.key, safe="")
+
+
+def write_json(path: Path, data: dict, prefix: str) -> None:
+    """Replace a private JSON file atomically; callers translate I/O errors."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=prefix)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError()
+        result[key] = value
+    return result
 
 
 class State:
@@ -518,7 +579,7 @@ class State:
             except BlockingIOError:
                 raise ProfileBusy(directory / (profile + ".lock")) from None
             if self.path.exists():
-                data = json.loads(self.path.read_text())
+                data = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
                 self.validate(data)
                 self.data = data
         except OverviewError:
@@ -533,7 +594,7 @@ class State:
 
     @staticmethod
     def validate(data):
-        if (not isinstance(data, dict) or data.get("version") != 1
+        if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
                 or type(data.get("baseline")) is not bool or not isinstance(data.get("issues"), dict)):
             raise ValueError()
         if not data["baseline"] and data["issues"]:
@@ -551,23 +612,10 @@ class State:
             self.lock = None
 
     def save(self, data):
-        temp = None
         try:
-            fd, temp = tempfile.mkstemp(dir=self.path.parent, prefix=".state-")
-            with os.fdopen(fd, "w") as stream:
-                json.dump(data, stream, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, self.path)
+            write_json(self.path, data, ".state-")
         except OSError:
             raise OverviewError("Не удалось сохранить отметки на диск; изменения НЕ сохранены.") from None
-        finally:
-            if temp:
-                try:
-                    os.unlink(temp)
-                except OSError:
-                    # A leftover private temporary file must not mask the safe error.
-                    pass
         self.data = data
 
     def ingest(self, snapshot: Snapshot):

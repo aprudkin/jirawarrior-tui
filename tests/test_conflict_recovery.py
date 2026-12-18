@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from textual.events import MouseDown, MouseMove, MouseUp
 from textual.widgets import Button, Static
 
 from jira_overview.app import Overview, OwnerConfirmation
@@ -52,6 +53,9 @@ class ConflictRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(pilot, lambda: isinstance(app.screen, OwnerConfirmation))
         await pilot.pause()
 
+    def send_mouse(self, app, event_type, where, button=1):
+        app.post_message(event_type(None, *where, 0, 0, button, shift=False, meta=False, ctrl=False))
+
     async def test_no_conflict_or_other_error_has_no_process_action(self):
         for status in (200, 500):
             with self.subTest(status=status):
@@ -91,7 +95,26 @@ class ConflictRecoveryTests(unittest.IsolatedAsyncioTestCase):
         async with locked_process(self.root, self.state_dir, self.server.url) as process:
             async with self.running() as (app, pilot):
                 await self.find(app, pilot)
-                await pilot.click("#stop-owner")
+                dialog = app.screen
+                stop = dialog.query_one("#stop-owner", Button).region.offset
+                cancel = dialog.query_one("#cancel-owner", Button).region.offset
+                with patch("jira_overview.processes.os.kill") as kill:
+                    for button in (2, 3):
+                        self.send_mouse(app, MouseDown, stop, button)
+                        self.send_mouse(app, MouseUp, stop, button)
+                        await pilot.pause()
+                        self.assertIs(app.screen, dialog)
+                    self.send_mouse(app, MouseDown, stop)
+                    await pilot.pause()
+                    self.assertIs(app.screen, dialog)
+                    self.send_mouse(app, MouseMove, cancel)
+                    self.send_mouse(app, MouseMove, stop)
+                    self.send_mouse(app, MouseUp, stop)
+                    await pilot.pause()
+                    self.assertIs(app.screen, dialog)
+                    kill.assert_not_called()
+                self.send_mouse(app, MouseDown, stop)
+                self.send_mouse(app, MouseUp, stop)
                 await self.wait_for(pilot, lambda: app.snapshot is not None and not app.refreshing)
                 await asyncio.wait_for(process.wait(), 3)
                 self.assertEqual(process.returncode, 0)

@@ -3,12 +3,13 @@ from datetime import datetime
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 import httpx
 
-from jira_overview.core import Jira
+from jira_overview.core import Jira, ProfileBusy, State, write_json
 from jira_overview.session import ReviewSession
 from support.jira import Server, TOKEN, comment, issue
 
@@ -547,6 +548,76 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_until(lambda: not session.view.opening)
         self.assertTrue(reentered)
 
+    async def test_close_joins_inflight_disk_write_before_unlock(self):
+        session = self.make_session()
+        self.addAsyncCleanup(session.aclose)
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        self.server.issues[0]["comments"].append(comment(99))
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        shown = session.view.items[0].issue
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_save(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("write blocked the event loop")
+            write_json(*args)
+
+        with patch("jira_overview.core.write_json", slow_save):
+            try:
+                session.open(shown)
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                close = asyncio.create_task(session.aclose())
+                await self.wait_until(lambda: session._closing)
+                self.assertFalse(close.done())
+                with self.assertRaises(ProfileBusy):
+                    State(Path(self.temp.name), self.server.url, "key:me")
+            finally:
+                release.set()
+            await close
+        replacement = State(Path(self.temp.name), self.server.url, "key:me")
+        try:
+            self.assertEqual(replacement.markers(shown), (False, 0))
+        finally:
+            replacement.close()
+
+    async def test_inflight_ack_and_refresh_keep_both_disk_updates(self):
+        session = self.make_session()
+        self.addAsyncCleanup(session.aclose)
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        self.server.issues[0]["comments"].append(comment(99))
+        session.refresh()
+        await self.wait_until(lambda: not session.view.refreshing)
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed_ack(path, data, prefix):
+            if "3" not in data["issues"]:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("write blocked the event loop")
+            write_json(path, data, prefix)
+
+        with patch("jira_overview.core.write_json", delayed_ack):
+            try:
+                session.open(session.view.items[0].issue)
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                self.server.issues[0]["comments"].append(comment(100))
+                self.server.issues.append(issue(3))
+                session.refresh()
+                await self.wait_until(lambda: any(path.endswith("/3/comment")
+                                                  for _, path, *_ in self.server.requests))
+            finally:
+                release.set()
+            await self.wait_until(lambda: not session.view.opening and not session.view.refreshing)
+        self.assertEqual(session.view.items[0].unread_comments, 1)
+        records = json.loads(next(Path(self.temp.name).glob("*.json")).read_bytes())["issues"]
+        self.assertTrue(records["3"]["new"])
+        self.assertEqual(set(records["1"]["seen"]), {"10", "99"})
+
     async def test_close_cancels_browser_wait_before_releasing_profile(self):
         entered, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -572,7 +643,6 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         self.server.request_release.set()
         self.assertTrue(cancelled.is_set())
         replacement = Jira(self.server.url, TOKEN, allow_local_http=True)
-        from jira_overview.core import State
         assert session.view.user_id is not None
         state = State(Path(self.temp.name), self.server.url, session.view.user_id)
         state.close()
@@ -618,7 +688,6 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         first.cancel()
         await asyncio.sleep(0)
-        from jira_overview.core import State
         assert session.view.user_id is not None
         with self.assertRaises(Exception):
             State(Path(self.temp.name), self.server.url, session.view.user_id)
@@ -669,6 +738,29 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("повреждено", corrupted.view.refresh_error)
         self.assertEqual(state_path.read_text(), "synthetic corruption")
         await corrupted.aclose()
+
+    async def test_ambiguous_history_is_never_rewritten(self):
+        session = self.make_session()
+        self.addAsyncCleanup(session.aclose)
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        await session.aclose()
+        path = next(Path(self.temp.name).glob("*.json"))
+        for content in ('{"version":true,"baseline":true,"issues":{}}',
+                        '{"version":1.0,"baseline":true,"issues":{}}',
+                        '{"version":1,"baseline":true,"issues":{"1":{"new":true,"seen":[]}},"issues":{}}',
+                        '{"version":1,"baseline":true,"issues":{"1":{"new":true,"new":false,"seen":[]}}}'):
+            with self.subTest(content=content):
+                path.write_text(content)
+                retry = self.make_session()
+                try:
+                    await retry.start()
+                    await self.wait_until(lambda retry=retry: not retry.view.refreshing)
+                    self.assertIn("повреждено", retry.view.refresh_error or "")
+                    self.assertIsNone(retry.view.snapshot)
+                    self.assertEqual(path.read_text(), content)
+                finally:
+                    await retry.aclose()
 
     async def test_account_change_blocks_sprint_write_until_original_identity_is_confirmed(self):
         session = self.make_session()
@@ -721,7 +813,6 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_releases_state_and_jira_exactly_once(self):
         from unittest.mock import AsyncMock, patch
-        from jira_overview.core import State
         jira = Jira(self.server.url, TOKEN, allow_local_http=True)
         original_close = jira.close
         jira.close = AsyncMock(wraps=original_close)

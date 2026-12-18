@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 import sys
 import time
@@ -9,12 +10,15 @@ from typing import Awaitable, Callable
 
 from rich.spinner import Spinner
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.errors import NoWidget
+from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Input, OptionList, Static
+from textual.widgets._footer import FooterKey
 from textual.widgets.option_list import Option
 
 from .core import Issue, Jira, OverviewError, Sprint
@@ -55,8 +59,7 @@ class SettingsPanel(Vertical):
                 Binding("t", "app.toggle_themes", "Темы", priority=True),
                 Binding("T", "app.toggle_themes", show=False, priority=True),
                 Binding("r", "app.refresh", "Обновить", priority=True),
-                Binding("q", "app.quit", "Выход", priority=True),
-                Binding("ctrl+c", "app.quit", show=False, priority=True)]
+                Binding("q", "app.quit", "Выход", priority=True)]
     DEFAULT_CSS = """
     SettingsPanel {
         display: none;
@@ -92,8 +95,7 @@ class SettingsPanel(Vertical):
 class OwnerConfirmation(ModalScreen[bool]):
     """Finding a process is not consent to stop it; cancellation is the default."""
     BINDINGS = [Binding("escape", "cancel", "Отмена", priority=True),
-                Binding("q", "app.quit", "Выход", priority=True),
-                Binding("ctrl+c", "app.quit", show=False, priority=True)]
+                Binding("q", "app.quit", "Выход", priority=True)]
     DEFAULT_CSS = """
     OwnerConfirmation { align: center middle; }
     #owner-dialog {
@@ -133,16 +135,15 @@ class OwnerConfirmation(ModalScreen[bool]):
 class SprintChoice(ModalScreen[Sprint | None]):
     """An explicit sprint choice is the write action; cancellation is the default."""
     BINDINGS = [Binding("escape", "cancel", "Отмена", priority=True),
-                Binding("q", "app.quit", "Выход", priority=True),
-                Binding("ctrl+c", "app.quit", show=False, priority=True)]
+                Binding("q", "app.quit", "Выход", priority=True)]
     DEFAULT_CSS = """
     SprintChoice { align: center middle; }
     #sprint-dialog {
-        width: 64; max-width: 95%; height: auto; max-height: 90%;
-        border: thick $primary; background: $surface; padding: 1 2;
+        width: 64; max-width: 95%; height: auto; max-height: 100%;
+        border: thick $primary; background: $surface; padding: 0 2;
     }
     #sprint-question { height: auto; }
-    #sprint-choices { height: auto; max-height: 10; }
+    #sprint-choices { height: auto; max-height: 50vh; }
     #cancel-sprint { height: 3; }
     """
 
@@ -173,6 +174,23 @@ class SprintChoice(ModalScreen[Sprint | None]):
         self.dismiss(next(sprint for sprint in self.choices if sprint.id == event.option_id))
 
 
+@dataclass(frozen=True, slots=True)
+class _IssueTarget:
+    table: IssueTable
+    version: int
+    shown: Issue | None
+
+
+@dataclass(slots=True)
+class _ProtectedPress:
+    widget: FooterKey | Button | OptionList
+    offset: Offset
+    button: int
+    issue: _IssueTarget | None
+    option: int | None
+    dragged: bool = False
+
+
 class Overview(App):
     TITLE = "Jira — мои задачи"
     ENABLE_COMMAND_PALETTE = False
@@ -185,8 +203,9 @@ class Overview(App):
     Footer { height: 1; }
     """
     BINDINGS = [("q", "quit", "Выход"), ("r", "refresh", "Обновить"),
-                ("a", "add_to_sprint", "Спринт"),
-                Binding("A", "add_to_sprint", show=False),
+                Binding("ctrl+c", "quit", show=False, priority=True),
+                Binding("a", "add_to_sprint", "Спринт", priority=True),
+                Binding("A", "add_to_sprint", show=False, priority=True),
                 ("e", "toggle_epics", "Эпики"),
                 Binding("е", "toggle_epics", show=False),
                 ("t", "toggle_themes", "Темы"),
@@ -195,7 +214,8 @@ class Overview(App):
                 Binding("S", "toggle_settings", show=False),
                 ("p", "find_other_instance", "Найти экземпляр"),
                 Binding("P", "find_other_instance", show=False),
-                ("tab", "focus_next", "Область"), ("enter", "noop", "Открыть")]
+                ("tab", "focus_next", "Область"),
+                Binding("enter", "open_selected_issue", "Открыть", priority=True)]
 
     def __init__(self, jira: Jira, state_dir: Path, interval: float = DEFAULT_REFRESH_SECONDS,
                  browser: Callable[[str], Awaitable[bool]] = open_browser):
@@ -211,6 +231,7 @@ class Overview(App):
         self._owner_dialog: OwnerConfirmation | None = None
         self._sprint_navigation = False
         self._sprint_dialog: SprintChoice | None = None
+        self._protected_press: _ProtectedPress | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="body"):
@@ -295,9 +316,6 @@ class Overview(App):
         if not self._panel_open and self._owner_dialog is None:
             self.session.find_lock_owner()
 
-    def action_noop(self):
-        pass
-
     @property
     def _panel_open(self):
         return self._theme_before_preview is not None or self._settings_open
@@ -308,8 +326,8 @@ class Overview(App):
             return False
         if self.session.view.sprint_busy and action not in {"quit", "refresh"}:
             return False
-        if action == "add_to_sprint" and self._panel_open:
-            return False
+        if action in {"add_to_sprint", "open_selected_issue"}:
+            return not self._panel_open and isinstance(self.focused, IssueTable)
         if action == "find_other_instance":
             view = self.session.view
             return (view.profile_busy and not view.refreshing and not view.recovery_busy
@@ -440,15 +458,101 @@ class Overview(App):
         self.session.set_interval(interval)
         self.action_cancel_settings()
 
+    def _issue_target(self) -> _IssueTarget | None:
+        table = self.focused
+        if not isinstance(table, IssueTable):
+            return None
+        return _IssueTarget(table, table.paint_version,
+                            self.query_one(OverviewPresentation).selected_issue)
+
+    def _activate_issue(self, action: str, target: _IssueTarget) -> None:
+        table, shown = target.table, target.shown
+        if (not self.is_running or self.focused is not table or table.paint_version != target.version
+                or not self.check_action(action, ())):
+            return
+        if self.query_one(OverviewPresentation).selected_issue is not shown:
+            return
+        if action == "add_to_sprint":
+            if shown is None:
+                self.notify("Сначала выберите задачу в обзоре.", title="Спринт", severity="warning")
+            else:
+                self.session.add_to_sprint(shown)
+        elif shown is not None:
+            table.post_message(IssueActivated(shown))
+
+    def _queue_issue_action(self, action: str) -> None:
+        # Priority bindings capture the row before Textual forwards the key to a widget.
+        target = self._issue_target()
+        if target is not None:
+            target.table.call_later(self._activate_issue, action, target)
+
     def action_add_to_sprint(self):
-        if (self._panel_open or self._owner_dialog is not None or self._sprint_dialog is not None
-                or self.session.view.sprint_busy):
+        self._queue_issue_action("add_to_sprint")
+
+    def action_open_selected_issue(self):
+        self._queue_issue_action("open_selected_issue")
+
+    async def on_event(self, event: events.Event) -> None:
+        if isinstance(event, events.AppBlur):
+            self._protected_press = None
+        if (isinstance(event, events.MouseEvent) and not event.is_forwarded
+                and self._handle_protected_mouse(event)):
+            if not self.app_focus and isinstance(event, events.MouseDown):
+                self.app_focus = True
+            self.mouse_position = event.screen_offset
             return
-        shown = self.query_one(OverviewPresentation).selected_issue
-        if shown is None:
-            self.notify("Сначала выберите задачу в обзоре.", title="Спринт", severity="warning")
-            return
-        self.session.add_to_sprint(shown)
+        await super().on_event(event)
+
+    def _protected_widget(self, offset: Offset) -> FooterKey | Button | OptionList | None:
+        widget = self.mouse_captured
+        if widget is None:
+            try:
+                widget, _ = self.get_widget_at(*offset)
+            except NoWidget:
+                return None
+        if isinstance(widget, FooterKey) and widget.action == "add_to_sprint":
+            return widget
+        if isinstance(widget, Button) and widget.id == "stop-owner":
+            return widget
+        if isinstance(widget, OptionList) and widget.id == "sprint-choices":
+            return widget
+        return None
+
+    def _handle_protected_mouse(self, event: events.MouseEvent) -> bool:
+        # FooterKey acts on press. The default Click checks only widget identity,
+        # not the mouse button, movement, or option within an OptionList.
+        press = self._protected_press
+        if isinstance(event, events.MouseMove):
+            if press is not None and event.screen_offset != press.offset:
+                press.dragged = True
+            return False
+        if not isinstance(event, (events.MouseDown, events.MouseUp)):
+            return False
+
+        offset = event.screen_offset
+        widget = self._protected_widget(offset)
+        option = (self.screen.get_style_at(*offset).meta.get("option")
+                  if isinstance(widget, OptionList) else None)
+        self._protected_press = None
+        if isinstance(event, events.MouseDown):
+            if widget is not None:
+                issue = self._issue_target() if event.button == 1 and isinstance(widget, FooterKey) else None
+                self._protected_press = _ProtectedPress(widget, offset, event.button, issue, option)
+            return widget is not None
+
+        if press is None:
+            return widget is not None
+        if (press.button == event.button == 1 and not press.dragged and press.offset == offset
+                and press.widget is widget and press.option == option):
+            if isinstance(widget, FooterKey) and press.issue is not None:
+                self._activate_issue("add_to_sprint", press.issue)
+            elif isinstance(widget, Button):
+                widget.action_press()
+            elif (isinstance(widget, OptionList) and not widget.disabled
+                  and option is not None and 0 <= option < widget.option_count):
+                widget.highlighted = option
+                widget.action_select()
+        return True
 
     def action_refresh(self):
         self.session.refresh()

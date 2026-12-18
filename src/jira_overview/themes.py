@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import tempfile
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -14,7 +12,7 @@ from textual.theme import Theme
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
-from .core import OverviewError
+from .core import OverviewError, write_json
 
 
 # Static adaptations, not editor/terminal plugins. Pinned upstream sources and
@@ -546,24 +544,11 @@ def read_theme(path: Path, available: dict[str, Theme]) -> str | None:
 
 
 def write_theme(path: Path, name: str) -> None:
-    temporary = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".theme-")
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"version": 1, "theme": name}, stream)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        write_json(path, {"version": 1, "theme": name}, ".theme-")
     except OSError:
         raise OverviewError("Не удалось сохранить тему. Прежняя настройка сохранена; повторите или отмените выбор.") from None
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
 
 
 class ThemePanel(Vertical):

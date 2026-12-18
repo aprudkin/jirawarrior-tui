@@ -106,6 +106,83 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(OverviewError):
                         await self.jira._sprint_state("1")
 
+    async def test_author_uses_strongest_common_identifier_across_pages(self):
+        self.items = [issue(1)]
+        original = self.jira.get
+
+        async def get(path, params=None):
+            if path.endswith("/myself"):
+                return {"key": "me", "name": "login", "displayName": "Me"}
+            if path.endswith("/comment"):
+                authors = [{"name": "login"}, {"key": "other", "name": "login"},
+                           {"key": "me", "name": "old-login"}]
+                assert params is not None
+                start = params["startAt"]
+                return {"comments": [{**comment(start), "author": authors[start]}],
+                        "startAt": start, "total": len(authors)}
+            return await original(path, params)
+
+        with patch.object(self.jira, "get", get):
+            snapshot = await self.jira.snapshot()
+        self.assertEqual(snapshot.user_id, "key:me")
+        self.assertEqual(snapshot.issues[0].comments, {"0", "1", "2"})
+        self.assertEqual(snapshot.issues[0].foreign_comments, {"1"})
+
+    async def test_bad_first_comment_stops_before_requesting_another_page(self):
+        self.items = [issue(1)]
+        starts = []
+
+        async def malformed(request):
+            start = int(request.url.params["startAt"])
+            starts.append(start)
+            return httpx.Response(200, json={"comments": [{"id": str(start)}],
+                                             "startAt": start, "total": 2})
+
+        with patch.object(self, "comment_page", malformed), self.assertRaises(OverviewError):
+            await self.jira.snapshot()
+        self.assertEqual(starts, [0])
+
+    async def test_context_and_sprints_share_bounded_deduplicated_loading(self):
+        self.items = [issue(i, [{"id": i}], parent=f"DEMO-{100+i}") for i in range(1, 7)]
+        self.items.append(issue(7, [{"id": 1}], parent="DEMO-101"))
+        original = self.jira.get
+        requested = set()
+        active = 0
+        peak = {}
+        gates = {phase: asyncio.Event() for phase in ("parent", "epic", "sprint")}
+
+        async def get(path, params=None):
+            nonlocal active
+            if "/sprint/" in path:
+                phase = "sprint"
+                sid = int(path.rsplit("/", 1)[1])
+                data = {"id": sid, "name": f"Sprint {sid}", "state": "active"}
+            elif "/issue/DEMO-" in path:
+                iid = int(path.rsplit("-", 1)[1])
+                phase = "parent" if iid < 200 else "epic"
+                data = issue(iid, epic=True) if iid >= 200 else issue(iid, epic_key=f"DEMO-{iid+100}")
+            else:
+                return await original(path, params)
+            self.assertNotIn(path, requested)
+            requested.add(path)
+            active += 1
+            peak[phase] = max(active, peak.get(phase, 0))
+            if active == 4:
+                gates[phase].set()
+            try:
+                await gates[phase].wait()
+                await asyncio.sleep(0)
+                return data
+            finally:
+                active -= 1
+
+        with patch.object(self.jira, "get", get):
+            snapshot = await asyncio.wait_for(self.jira.snapshot(), 3)
+        self.assertEqual(peak, {"parent": 4, "epic": 4, "sprint": 4})
+        self.assertEqual(len(snapshot.active_sprints), 6)
+        self.assertEqual({i.key for i in snapshot.issues if not i.tracked},
+                         {f"DEMO-{n+i}" for n in (100, 200) for i in range(1, 7)})
+
     async def test_comment_reads_overlap_with_a_fixed_bound_and_sequential_pages(self):
         entered, release = asyncio.Event(), asyncio.Event()
         active = set()

@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from jira_overview.core import Issue, Jira, OverviewError, RateLimited, Sprint
+from jira_overview.core import AccountChanged, Issue, Jira, OverviewError, RateLimited, Sprint
 
 
 class SprintFixture:
@@ -20,8 +20,10 @@ class SprintFixture:
         ]
         self.issue = {"id": "10001", "key": "ABC-1", "fields": {
             "issuetype": {"name": "Задача", "subtask": False}, "parent": None,
+            "assignee": {"key": "me"}, "resolution": None, "status": {"name": "Open"},
             "customfield_456": None, "customfield_123": None,
         }}
+        self.user = "me"
         self.other_issues = {}
         self.sprints = {7: {"id": 7, "name": "Current", "state": "active"},
                         8: {"id": 8, "name": "Other", "state": "future"},
@@ -38,19 +40,24 @@ class SprintFixture:
         self.calls.append((request.method, request.url.path, request.content))
         path = request.url.path.removeprefix("/jira")
         if path == "/rest/api/2/myself":
-            return httpx.Response(200, json={"key": "me"})
+            return httpx.Response(200, json={"key": self.user})
         if path == "/rest/api/2/field":
             return httpx.Response(200, json=self.fields)
-        issues = {self.issue["id"]: self.issue, **self.other_issues}
+        issues = {"10001": self.issue, **self.other_issues}
         if path.startswith("/rest/api/2/issue/"):
             iid = path.rsplit("/", 1)[1]
             if self.fail_verify and self.posts and iid == "10001":
                 return httpx.Response(503, text="secret body")
-            return httpx.Response(200, json=copy.deepcopy(issues[iid]))
+            issue = issues[iid]
+            requested = request.url.params["fields"].split(",")
+            return httpx.Response(200, json={**issue, "fields": {
+                field: issue["fields"][field] for field in requested if field in issue["fields"]
+            }})
         if request.method == "POST":
             if self.apply:
                 iid = json.loads(request.content)["issues"][0]
-                issues[iid]["fields"]["customfield_123"] = [{"id": 7}]
+                sid = int(path.split("/")[-2])
+                issues[iid]["fields"]["customfield_123"] = [{"id": sid}]
             if self.drop:
                 raise httpx.ReadError("secret URL/token/body")
             return httpx.Response(self.post_status, text="secret body", headers={
@@ -109,10 +116,11 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
         del self.fixture.issue["fields"]["customfield_123"]
         with self.assertRaises(OverviewError):
             await self.jira.add_to_sprint(self.shown, self.target, "key:me")
-        self.fixture.issue = copy.deepcopy(original)
-        self.fixture.issue["id"] = "10002"
-        with self.assertRaises(OverviewError):
-            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        for field, value in (("id", "10002"), ("key", "MOVED-1")):
+            with self.subTest(field=field):
+                self.fixture.issue = {**original, field: value}
+                with self.assertRaises(OverviewError):
+                    await self.jira.add_to_sprint(self.shown, self.target, "key:me")
         self.assertEqual(self.fixture.posts, [])
         for shown in (replace(self.shown, is_epic=True), replace(self.shown, is_subtask=True),
                       replace(self.shown, tracked=False), replace(self.shown, id="../1")):
@@ -120,6 +128,32 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OverviewError):
                 await self.jira.add_to_sprint(shown, self.target, "key:me")
             self.assertEqual(len(self.fixture.calls), calls)
+
+    async def test_rejects_changed_or_unknown_issue_scope_without_post(self):
+        original = self.fixture.issue["fields"].copy()
+        for field, value in (
+            ("assignee", {"key": "other"}), ("assignee", None), ("assignee", {}),
+            ("resolution", {"id": "1"}), ("status", {"name": "VeRiFYinG"}),
+            ("status", {"name": ""}), ("status", None),
+        ):
+            with self.subTest(field=field, value=value):
+                self.fixture.issue["fields"] = {**original, field: value}
+                with self.assertRaises(OverviewError):
+                    await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        for field in ("assignee", "resolution", "status"):
+            with self.subTest(missing=field):
+                self.fixture.issue["fields"] = original.copy()
+                del self.fixture.issue["fields"][field]
+                with self.assertRaises(OverviewError):
+                    await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.assertEqual(self.fixture.posts, [])
+
+    async def test_account_changed_is_not_masked_by_changed_assignee(self):
+        self.fixture.user = "other"
+        self.fixture.issue["fields"]["assignee"] = {"key": "other"}
+        with self.assertRaises(AccountChanged):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.assertEqual(self.fixture.posts, [])
 
     async def test_unknown_transport_outcome_reconciles_and_never_reposts_automatically(self):
         self.fixture.drop = True
@@ -131,6 +165,20 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(OverviewError, "не подтвердила"):
             await self.jira.add_to_sprint(self.shown, self.target, "key:me")
         self.assertEqual(len(self.fixture.posts), 2)
+
+    async def test_accepted_is_confirmed_by_membership_and_not_reposted(self):
+        self.fixture.post_status = 202
+        self.assertTrue(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
+        self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
+        self.assertEqual(len(self.fixture.posts), 1)
+
+    async def test_accepted_without_target_membership_is_not_success(self):
+        self.fixture.post_status = 202
+        self.fixture.apply = False
+        self.fixture.issue["fields"]["customfield_123"] = [{"id": 9}]
+        with self.assertRaisesRegex(OverviewError, "не подтвердила"):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.assertEqual(len(self.fixture.posts), 1)
 
     async def test_failed_verification_is_unknown_and_next_action_reads_before_post(self):
         self.fixture.fail_verify = True
@@ -175,6 +223,42 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RateLimited):
             await self.jira.add_to_sprint(self.shown, self.target, "key:me")
         self.assertEqual(len(self.fixture.calls), calls)
+
+    async def test_unverified_accepted_write_blocks_other_writes_until_stable_id_readback(self):
+        other = copy.deepcopy(self.fixture.issue)
+        other.update(id="10002", key="ABC-2")
+        self.fixture.other_issues["10002"] = other
+        second = replace(self.shown, id="10002", key="ABC-2")
+        other_target = Sprint("8", "Other")
+        self.fixture.sprints[8]["state"] = "active"
+        self.fixture.post_status = 202
+        self.fixture.fail_verify = True
+        with self.assertRaisesRegex(OverviewError, "неизвестен"):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        with self.assertRaisesRegex(OverviewError, "предыдущего"):
+            await self.jira.add_to_sprint(second, other_target, "key:me")
+        self.assertEqual(len(self.fixture.posts), 1)
+
+        self.fixture.fail_verify = False
+        self.fixture.issue["id"] = "99999"
+        with self.assertRaisesRegex(OverviewError, "предыдущего"):
+            await self.jira.add_to_sprint(second, other_target, "key:me")
+        self.assertEqual(len(self.fixture.posts), 1)
+
+        self.fixture.issue.update(id="10001", key="MOVED-1")
+        self.fixture.issue["fields"].update(
+            issuetype={"subtask": True}, assignee={"key": "other"},
+            resolution={"id": "1"}, status={"name": "Verifying"},
+        )
+        self.fixture.sprints[7]["state"] = "closed"
+        self.fixture.post_status = 204
+        calls = len(self.fixture.calls)
+        self.assertTrue(await self.jira.add_to_sprint(second, other_target, "key:me"))
+        trace = [(method, path) for method, path, _ in self.fixture.calls[calls:]]
+        self.assertLess(trace.index(("GET", "/jira/rest/api/2/issue/10001")),
+                        trace.index(("POST", "/jira/rest/agile/1.0/sprint/8/issue")))
+        self.assertFalse(await self.jira.add_to_sprint(second, other_target, "key:me"))
+        self.assertEqual(len(self.fixture.posts), 2)
 
     async def test_unverified_a_is_reconciled_before_any_write_to_b(self):
         other = copy.deepcopy(self.fixture.issue)

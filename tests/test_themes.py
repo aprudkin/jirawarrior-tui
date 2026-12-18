@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 from rich.color import Color
 from rich.text import Text
 from textual.color import Color as UIColour
+from textual.events import Key
 from textual.widgets import OptionList
 
 from jira_overview.app import IssueTable, Overview
@@ -333,6 +334,19 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(table._key_at(table.cursor_row), "2")
                     self.assertFalse(self.preference.exists())
 
+    async def test_ctrl_c_exits_from_theme_preview_without_saving(self):
+        async with self.running() as (app, pilot):
+            original = app.theme
+            await pilot.press("t", "end")
+            self.assertTrue(app.query_one("#themes").display)
+            self.assertNotEqual(app.theme, original)
+            app.post_message(Key("ctrl+c", None))
+            async with asyncio.timeout(3):
+                while app.is_running:
+                    await asyncio.sleep(0.01)
+        self.assertTrue(app.session.view.closed)
+        self.assertFalse(self.preference.exists())
+        self.assertEqual(self.opened, [])
     async def test_mouse_previews_but_only_enter_commits_and_survives_restart(self):
         async with self.running() as (app, pilot):
             before = self.history()
@@ -406,7 +420,7 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
         async with self.running() as (app, pilot):
             await pilot.press("t")
             await self.select_theme(app, pilot, "textual-light")
-            with patch("jira_overview.themes.os.replace", side_effect=PermissionError("private path")):
+            with patch("jira_overview.core.os.replace", side_effect=PermissionError("private path")):
                 await pilot.press("enter")
                 await pilot.pause()
             self.assertTrue(app.query_one("#themes").display)
