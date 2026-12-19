@@ -170,6 +170,30 @@ class PresentationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(presentation.selected_issue, other.shown["10"])
             self.assertFalse(other.shown["10"].tracked)
 
+    async def test_refresh_follows_parent_when_only_the_other_role_remains(self):
+        async with PresentationHarness().run_test() as pilot:
+            app = pilot.app
+            presentation = app.query_one(OverviewPresentation)
+            sprint = app.query_one("#sprint", IssueTable)
+            other = app.query_one("#other", IssueTable)
+            tracked = review_item(10)
+            filler = review_item(2, status="Open")
+            child_in_sprint = review_item(1, sprint=True, parent_key="DEMO-10")
+            presentation.present((tracked, filler, child_in_sprint))
+            app.screen.set_focus(other)
+            other.move_cursor(row=other.get_row_index("10"))
+            presentation.present((review_item(10, tracked=False), filler, child_in_sprint))
+            await pilot.pause()
+            self.assertIs(app.focused, sprint)
+            self.assertIs(presentation.selected_issue, sprint.shown["10"])
+            self.assertFalse(sprint.shown["10"].tracked)
+
+            child_in_other = review_item(1, parent_key="DEMO-10")
+            presentation.present((tracked, filler, child_in_other))
+            await pilot.pause()
+            self.assertIs(app.focused, other)
+            self.assertIs(presentation.selected_issue, tracked.issue)
+
     async def test_activation_captures_exact_shown_issue_before_later_repaint(self):
         async with PresentationHarness().run_test() as pilot:
             app = pilot.app

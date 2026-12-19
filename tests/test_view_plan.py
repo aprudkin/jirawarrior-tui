@@ -1,7 +1,7 @@
 """Pure grouping, ordering, filtering and measurement; no TUI event loop."""
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 from rich.text import Text
 from support.items import review_item
@@ -10,6 +10,16 @@ from jira_overview.view_plan import build_plan
 
 
 class ViewPlanTests(unittest.TestCase):
+    def test_local_calendar_overflow_keeps_the_issue_and_its_sort_order(self):
+        class EasternDateTime(datetime):
+            def astimezone(self, tz=None):
+                return super().astimezone(timezone(timedelta(hours=1)))
+
+        edge = EasternDateTime(9999, 12, 31, 23, 59, tzinfo=UTC)
+        rows = build_plan((review_item(1), review_item(2, updated=edge))).tables[1].rows
+        self.assertEqual(rows[0][0].key, "DEMO-2")
+        self.assertEqual(rows[0][1][3].plain, "—")
+
     def test_families_stay_contiguous_and_sort_only_by_parent_in_all_views(self):
         old = datetime(2020, 1, 1, tzinfo=UTC)
         recent = datetime(2026, 1, 1, tzinfo=UTC)

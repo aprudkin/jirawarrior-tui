@@ -1,10 +1,9 @@
 """Refresh preference, independent of Jira profiles and private TOML."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from .core import OverviewError, write_json
+from .core import OverviewError, read_json, write_json
 
 DEFAULT_REFRESH_SECONDS = 3600
 
@@ -17,7 +16,7 @@ def validate_refresh_seconds(value: object) -> int | float:
 
 def read_refresh_seconds(path: Path) -> int | float | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_json(path)
         if (not isinstance(data, dict) or type(data.get("version")) is not int
                 or data["version"] != 1):
             raise ValueError()

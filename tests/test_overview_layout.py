@@ -230,6 +230,40 @@ class OverviewLayoutTests(OverviewCase):
             self.assertEqual(other_heading.region.y - sprint.region.bottom, 1)
             self.assertEqual(self.opened, [])
 
+    async def test_small_viewport_keeps_both_rows_with_filter_status_and_notice(self):
+        self.server.display_name = "Synthetic account " * 7
+        self.server.issues[0]["fields"]["summary"] = "Synthetic long task " * 8
+        self.server.issues[0]["fields"]["customfield_123"] = [
+            {"id": sid} for sid in (1, 2, 4, 5, 6, 7, 8)]
+        async with self.running(size=(45, 28)) as (app, pilot):
+            self.browser_ok = False
+            await pilot.press("/", *"synthetic", "enter", "enter")
+            await self.settled(app, pilot)
+            self.server.status = 503
+            await self.refresh(app, pilot)
+            await pilot.pause()
+            connection = app.query_one("#connection", Static)
+            self.assertEqual(connection.size.height, 4)
+
+            await pilot.resize_terminal(45, 16)
+            await pilot.pause()
+            sprint = app.query_one("#sprint", IssueTable)
+            other = app.query_one("#other", IssueTable)
+            for table in (sprint, other):
+                self.assertTrue(table.show_horizontal_scrollbar)
+                self.assertGreater(table.scrollable_content_region.height, table.header_height)
+            self.assertLessEqual(other.region.bottom, 15)
+            self.assertLess(connection.size.height, 4)
+
+            screenshot = ElementTree.fromstring(app.export_screenshot())
+            visible_text = " ".join("".join(screenshot.itertext()).split())
+            for expected in ("DEMO-1", "DEMO-2", "HTTP 503", "Браузер не принял ссылку"):
+                self.assertIn(expected, visible_text)
+
+            await pilot.resize_terminal(45, 28)
+            await pilot.pause()
+            self.assertEqual(connection.size.height, 4)
+
     async def test_long_sprint_keeps_both_areas_visible_and_independently_scrollable(self):
         self.server.page_size = 100
         self.server.issues = ([issue(i, [{"id": 1}]) for i in range(1, 31)] +

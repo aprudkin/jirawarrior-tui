@@ -106,6 +106,12 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(OverviewError):
                         await self.jira._sprint_state("1")
 
+    async def test_excessively_nested_response_is_a_safe_load_error(self):
+        nested = httpx.Response(200, content=b"[" * 20_000 + b"]" * 20_000)
+        with (patch.object(self.jira.client, "get", return_value=nested),
+              self.assertRaisesRegex(OverviewError, "некорректный JSON")):
+            await self.jira.snapshot()
+
     async def test_author_uses_strongest_common_identifier_across_pages(self):
         self.items = [issue(1)]
         original = self.jira.get

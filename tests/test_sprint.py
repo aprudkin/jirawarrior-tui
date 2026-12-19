@@ -152,6 +152,35 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("уже", app.session.view.sprint_notice)
             self.assertEqual(self.opened, [])
 
+    async def test_navigation_and_sprint_key_received_together_add_the_later_row(self):
+        self.server.issues.append(issue(3))
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await self.wait_until(lambda: app.snapshot is not None and not app.refreshing)
+            table = app.query_one("#other", IssueTable)
+            table.focus()
+            await pilot.pause()
+            self.assertEqual(table._key_at(table.cursor_row), "2")
+            entered, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def block_table():
+                entered.set()
+                await release.wait()
+
+            table.call_later(block_table)
+            try:
+                async with asyncio.timeout(3):
+                    await entered.wait()
+                    app.post_message(Key("down", None))
+                    app.post_message(Key("A", "A"))
+                    app.call_later(received.set)
+                    await received.wait()
+            finally:
+                release.set()
+
+            await self.wait_until(lambda: bool(self.posts) and not app.session.view.sprint_busy)
+            self.assertEqual([entry[2] for entry in self.posts], [{"issues": ["3"]}])
+
     async def test_sprint_keys_received_before_refresh_cannot_write_after_repaint(self):
         app = self.app()
         async with app.run_test(size=(100, 30)) as pilot:

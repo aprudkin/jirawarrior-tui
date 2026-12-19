@@ -746,7 +746,8 @@ class ReviewSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_until(lambda: not session.view.refreshing)
         await session.aclose()
         path = next(Path(self.temp.name).glob("*.json"))
-        for content in ('{"version":true,"baseline":true,"issues":{}}',
+        for content in ("[" * 20_000 + "]" * 20_000,
+                        '{"version":true,"baseline":true,"issues":{}}',
                         '{"version":1.0,"baseline":true,"issues":{}}',
                         '{"version":1,"baseline":true,"issues":{"1":{"new":true,"seen":[]}},"issues":{}}',
                         '{"version":1,"baseline":true,"issues":{"1":{"new":true,"new":false,"seen":[]}}}'):

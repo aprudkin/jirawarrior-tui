@@ -1,7 +1,8 @@
 """Offline theme picker with preferences separate from Jira profiles."""
 from __future__ import annotations
 
-import json
+import fcntl
+import os
 from pathlib import Path
 
 from rich.text import Text
@@ -12,7 +13,7 @@ from textual.theme import Theme
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
-from .core import OverviewError, write_json
+from .core import OverviewError, read_json, write_json
 
 
 # Static adaptations, not editor/terminal plugins. Pinned upstream sources and
@@ -531,7 +532,7 @@ ADDITIONAL_THEMES = (
 
 def read_theme(path: Path, available: dict[str, Theme]) -> str | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_json(path)
         if (not isinstance(data, dict) or type(data.get("version")) is not int
                 or data["version"] != 1 or not isinstance(data.get("theme"), str)
                 or data["theme"] not in available or data["theme"] == "textual-ansi"):
@@ -583,6 +584,7 @@ class ThemePanel(Vertical):
                         if name != "textual-ansi"}
         self._favorites: set[str] = set()
         self._removed: list[str] = []
+        self._loaded_list: dict | None = None
         self._favorites_only = False
         self._choices = OptionList(id="theme-list", markup=False, compact=True)
 
@@ -593,26 +595,35 @@ class ThemePanel(Vertical):
         yield self._choices
         yield Static("", id="theme-hints")
 
+    def _read_list(self) -> dict | None:
+        try:
+            data = read_json(self._path)
+        except FileNotFoundError:
+            return None
+        if (not isinstance(data, dict) or type(data.get("version")) is not int
+                or data["version"] != 1 or data.keys() != {"version", "favorites", "removed"}):
+            raise ValueError()
+        for field in ("favorites", "removed"):
+            names = data.get(field)
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise ValueError()
+        return data
+
     def _load_list(self) -> None:
         self._favorites = set()
         self._removed = []
+        self._loaded_list = None
         self._editable = True
         try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
-            if (not isinstance(data, dict) or type(data.get("version")) is not int
-                    or data["version"] != 1):
-                raise ValueError()
-            for field in ("favorites", "removed"):
-                names = data.get(field)
-                if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-                    raise ValueError()
+            data = self._read_list()
+            if data is None:
+                return
             removed = list(dict.fromkeys(n for n in data["removed"] if n in self._themes))
             if len(removed) == len(self._themes):
                 raise ValueError()
             self._removed = removed
             self._favorites = self._themes.keys() & data["favorites"]
-        except FileNotFoundError:
-            pass
+            self._loaded_list = data
         except (OSError, ValueError):
             self._editable = False
             self.notify("Не удалось загрузить список тем. Изменения списка отключены.",
@@ -624,11 +635,28 @@ class ThemePanel(Vertical):
             return False
         try:
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_json(self._path, {"version": 1, "favorites": sorted(favorites),
-                                    "removed": removed}, ".theme-list-")
+            # Atomic JSON replacement changes its inode, so lock a separate file.
+            fd = os.open(self._path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self._read_list() != self._loaded_list:
+                    raise ValueError()
+                data = {"version": 1, "favorites": sorted(favorites), "removed": removed}
+                write_json(self._path, data, ".theme-list-")
+            finally:
+                os.close(fd)
+        except BlockingIOError:
+            self.notify("Список тем занят другим экземпляром. Повторите попытку.",
+                        title="Темы", severity="warning")
+            return False
+        except ValueError:
+            self.notify("Список тем изменился; изменения не сохранены. Откройте панель заново.",
+                        title="Темы", severity="warning")
+            return False
         except OSError:
             self.notify("Не удалось сохранить список тем.", title="Темы", severity="error")
             return False
+        self._loaded_list = data
         self._favorites, self._removed = favorites, removed
         return True
 

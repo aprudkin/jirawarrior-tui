@@ -1,6 +1,8 @@
 """Own the overview's tables, ordering, selection, and presentation geometry."""
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from rich.style import Style
 from textual import events, on
 from textual.app import ComposeResult
@@ -32,6 +34,8 @@ class IssueTable(DataTable):
                      if isinstance(ancestor, OverviewPresentation)), None)
 
     def post_message(self, message: Message) -> bool:
+        if isinstance(message, events.Blur):
+            self._focus_version += 1
         if isinstance(message, DataTable.RowSelected):
             key = message.row_key.value
             shown = self.shown.get(key) if key is not None else None
@@ -48,6 +52,7 @@ class IssueTable(DataTable):
                          cursor_foreground_priority="renderable", **kwargs)
         self.shown: dict[str, Issue] = {}
         self.paint_version = 0
+        self._focus_version = 0
         self._pressed_target: tuple[int, str] | None = None
 
     def _get_row_style(self, row_index: int, base_style: Style) -> Style:
@@ -59,6 +64,19 @@ class IssueTable(DataTable):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         return self.can_focus and super().check_action(action, parameters)
+
+    async def on_key(self, event: events.Key) -> None:
+        bindings = self._bindings.key_to_bindings.get(event.key)
+        if not bindings:
+            return
+        # Run table bindings here, not after bubbling to the app: cursor
+        # movement and activation callbacks must share this queue.
+        event.stop()
+        event.prevent_default()
+        if self.app.focused is self and self.can_focus:
+            for binding in bindings:
+                if not binding.priority and await self.app.run_action(binding.action, self):
+                    break
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         self._pressed_target = (event.style.meta.get("issue_target")
@@ -84,7 +102,7 @@ class IssueTable(DataTable):
 
     def on_resize(self):
         presentation = self._overview()
-        if presentation is not None and self.id != "epic":
+        if presentation is not None:
             self.call_after_refresh(presentation.fit_sprint_area)
 
     def _cursor_issue(self) -> Issue | None:
@@ -147,8 +165,9 @@ class OverviewPresentation(Vertical):
     IssueTable { height: 1fr; }
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, fit_header: Callable[[], None] | None = None, **kwargs):
         super().__init__(**kwargs)
+        self._fit_header = fit_header
         self.epic_mode = False
         self._items: tuple[ReviewItem, ...] | None = None
         self._suspended = False
@@ -242,7 +261,7 @@ class OverviewPresentation(Vertical):
         for area in ("sprint", "other", "epic"):
             self.query_one(f"#{area}-area").display = (area == "epic") == self.epic_mode
         self._paint()
-        self._focus_tasks(selected, allow_role_change=True)
+        self._focus_tasks(selected)
 
     def suspend_navigation(self) -> None:
         if self._suspended:
@@ -281,26 +300,26 @@ class OverviewPresentation(Vertical):
         return row is not None and row.tracked == selected.tracked
 
     def _restore_selection(self, tables: list[IssueTable], selected: Issue | None,
-                           preferred: IssueTable | None, *,
-                           allow_role_change: bool = False) -> IssueTable | None:
+                           preferred: IssueTable | None) -> IssueTable | None:
         if selected is None:
             return None
-        if preferred is not None and preferred in tables and self._matches(preferred, selected):
+        preferred = preferred if preferred in tables else None
+        if preferred is not None and self._matches(preferred, selected):
             target = preferred
         else:
             target = next((table for table in tables if self._matches(table, selected)), None)
-        if target is None and allow_role_change:
-            # Switching to/from epics can give the same issue a different role.
-            target = next((table for table in tables if selected.id in table.shown), None)
+        if target is None:
+            if preferred is not None and selected.id in preferred.shown:
+                target = preferred
+            else:
+                target = next((table for table in tables if selected.id in table.shown), None)
         if target is not None:
             target.move_cursor(row=target.get_row_index(selected.id))
         return target
 
-    def _focus_tasks(self, selected: Issue | None, preferred: IssueTable | None = None, *,
-                     allow_role_change: bool = False) -> None:
+    def _focus_tasks(self, selected: Issue | None, preferred: IssueTable | None = None) -> None:
         tables = self._visible_tables()
-        target = self._restore_selection(tables, selected, preferred,
-                                         allow_role_change=allow_role_change)
+        target = self._restore_selection(tables, selected, preferred)
         if target is None:
             target = (preferred if preferred is not None and preferred in tables
                       and preferred.row_count else
@@ -318,8 +337,29 @@ class OverviewPresentation(Vertical):
     def on_resize(self) -> None:
         self.call_after_refresh(self.fit_sprint_area)
 
+    @staticmethod
+    def _table_minimum_height(table: IssueTable) -> int:
+        return table.header_height + min(1, table.row_count) + table.scrollbar_size_horizontal
+
+    @property
+    def minimum_height(self) -> int:
+        editor = self.query_one("#summary-filter", Input)
+        filter_height = editor.outer_size.height if editor.display else 0
+        tables = self._visible_tables()
+        if self.epic_mode:
+            return filter_height + 3 + self._table_minimum_height(tables[0])
+        sprint, other = tables
+        # One heading per area and one blank line between areas. The other
+        # area also has a CSS minimum of four lines.
+        return (filter_height + 2 + self._table_minimum_height(sprint)
+                + max(4, 1 + self._table_minimum_height(other)))
+
     def fit_sprint_area(self) -> None:
-        if not self.is_running or self.epic_mode:
+        if not self.is_running:
+            return
+        if self._fit_header is not None:
+            self._fit_header()
+        if self.epic_mode:
             return
         size = self.query_one("#areas", Vertical).size
         if not size.width:
@@ -333,8 +373,8 @@ class OverviewPresentation(Vertical):
         sprint_natural = min(3, sprint_heading.get_content_height(size, viewport, size.width))
         other_natural = min(3, other_heading.get_content_height(size, viewport, size.width))
         available = max(0, size.height - 1)  # Keep the gap between the areas.
-        sprint_min = sprint.header_height + min(1, sprint.row_count) + sprint.scrollbar_size_horizontal
-        other_min = other.header_height + min(1, other.row_count) + other.scrollbar_size_horizontal
+        sprint_min = self._table_minimum_height(sprint)
+        other_min = self._table_minimum_height(other)
         other_minimum = max(4, other_min + other_natural)
         sprint_lines = min(sprint_natural, max(1, available - sprint_min - other_minimum))
         other_lines = min(other_natural, max(1, available - sprint_min - sprint_lines - other_min))
@@ -368,12 +408,13 @@ class OverviewPresentation(Vertical):
             self.query_one(f"#{planned.area}-heading", Static).update(planned.heading)
             for issue, cells in planned.rows:
                 table.add_row(*cells, key=issue.id)
-            if old_issue is not None and self._matches(table, old_issue):
+            if old_issue is not None and old_issue.id in table.shown:
                 table.move_cursor(row=table.get_row_index(old_issue.id))
             elif table.row_count:
                 table.move_cursor(row=old_row)
         if preferred is not None and selected is not None and not self._matches(preferred, selected):
-            target = self._restore_selection(self._visible_tables(), selected, None)
-            if target is not None:
+            target = self._restore_selection(self._visible_tables(), selected, preferred)
+            if target is not None and target is not preferred:
+                # Preserve the order of focus requests queued before this refresh.
                 target.focus()
         self.call_after_refresh(self.fit_sprint_area)

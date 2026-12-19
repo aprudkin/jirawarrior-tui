@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -225,7 +226,7 @@ class Jira:
             raise OverviewError(f"Ошибка Jira HTTP {code}; последний обзор сохранён.")
         try:
             return response.json()
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             raise OverviewError("Jira вернула некорректный JSON; обновление отклонено.") from None
 
     async def pages(self, path: str, field: str, params: dict | None = None) -> AsyncIterator[dict]:
@@ -267,19 +268,21 @@ class Jira:
         except (KeyError, TypeError, ValueError, AttributeError):
             raise OverviewError("Неполный или несовместимый ответ Jira; обновление отклонено.") from None
 
-    async def _software_fields(self) -> tuple[str, str, str]:
-        fields = await self.get("/rest/api/2/field")
+    @staticmethod
+    def _software_field(fields, kind: str, label: str) -> str:
         if not isinstance(fields, list):
             raise ValueError()
-        detected = []
-        for kind, label in (("gh-sprint", "Sprint"), ("gh-epic-label", "Epic Name"),
-                            ("gh-epic-link", "Epic Link")):
-            matches = [required_text(f, "id") for f in fields
-                       if f.get("schema", {}).get("custom") == "com.pyxis.greenhopper.jira:" + kind]
-            if len(matches) != 1:
-                raise OverviewError(f"Не удалось однозначно определить поле {label} по метаданным Jira.")
-            detected.append(matches[0])
-        return detected[0], detected[1], detected[2]
+        matches = [required_text(f, "id") for f in fields
+                   if f.get("schema", {}).get("custom") == "com.pyxis.greenhopper.jira:" + kind]
+        if len(matches) != 1:
+            raise OverviewError(f"Не удалось однозначно определить поле {label} по метаданным Jira.")
+        return matches[0]
+
+    async def _software_fields(self) -> tuple[str, str, str]:
+        fields = await self.get("/rest/api/2/field")
+        return (self._software_field(fields, "gh-sprint", "Sprint"),
+                self._software_field(fields, "gh-epic-label", "Epic Name"),
+                self._software_field(fields, "gh-epic-link", "Epic Link"))
 
     async def _snapshot(self, on_identity: Callable[[str], None] | None) -> Snapshot:
         me = await self.get("/rest/api/2/myself")
@@ -455,7 +458,8 @@ class Jira:
     async def _verify_membership(self, issue_id: str, sprint_id: str) -> bool:
         # A move, reassignment, or type change does not change the issue's ID.
         try:
-            sprint_field, _, _ = await self._software_fields()
+            fields = await self.get("/rest/api/2/field")
+            sprint_field = self._software_field(fields, "gh-sprint", "Sprint")
             data = await self.get("/rest/api/2/issue/" + quote(issue_id, safe=""),
                                   {"fields": sprint_field})
             if data["id"] != issue_id:
@@ -487,11 +491,16 @@ class Jira:
                 or shown.is_epic or shown.is_subtask or not shown.tracked):
             raise OverviewError("Выбранную задачу или спринт нельзя добавить.")
         if self._unverified_sprint_issue is not None:
+            previous = self._unverified_sprint_issue
             try:
-                await self._verify_membership(*self._unverified_sprint_issue)
+                confirmed = await self._verify_membership(*previous)
             except OverviewError:
-                raise OverviewError("Исход предыдущего добавления неизвестен; новая запись не отправлена.") from None
+                confirmed = False
+            if not confirmed:
+                raise OverviewError("Исход предыдущего добавления неизвестен; новая запись не отправлена.")
             self._unverified_sprint_issue = None
+            if previous == (shown.id, target.id):
+                return False
         state, name = await self._sprint_state(target.id)
         if state != "active" or name != target.name:
             raise OverviewError("Целевой спринт больше не активен или изменился.")
@@ -513,7 +522,8 @@ class Jira:
             )
         except httpx.HTTPError:
             response = None
-        if response is not None and response.status_code < 500 and not response.is_success:
+        if (response is not None and 300 <= response.status_code < 500
+                and response.status_code != 408):
             self._unverified_sprint_issue = None
             code = response.status_code
             if code == 401:
@@ -529,10 +539,12 @@ class Jira:
             added = await self._verify_membership(shown.id, target.id)
         except OverviewError:
             raise OverviewError("Результат добавления неизвестен; обновите задачу перед повтором.") from None
+        # A negative read can precede application of an accepted or timed-out
+        # request. Only positive membership ends the uncertainty in this session.
+        if not added:
+            raise OverviewError("Jira пока не подтвердила добавление; новые записи заблокированы до сверки.")
         self._unverified_sprint_issue = None
-        if added:
-            return True
-        raise OverviewError("Jira не подтвердила добавление; проверьте задачу перед повтором.")
+        return True
 
     def browser_url(self, issue: Issue) -> str:
         return self.url + "/browse/" + quote(issue.key, safe="")
@@ -562,6 +574,14 @@ def _unique_keys(pairs):
     return result
 
 
+def read_json(path: Path) -> Any:
+    """Reject ambiguous or excessively nested local state before any rewrite."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    except RecursionError:
+        raise ValueError("Слишком глубокая вложенность JSON.") from None
+
+
 class State:
     """Only IDs and unread flags persist. One lock per instance/account profile."""
     def __init__(self, directory: Path, instance: str, user: str):
@@ -579,7 +599,7 @@ class State:
             except BlockingIOError:
                 raise ProfileBusy(directory / (profile + ".lock")) from None
             if self.path.exists():
-                data = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+                data = read_json(self.path)
                 self.validate(data)
                 self.data = data
         except OverviewError:

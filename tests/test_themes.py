@@ -393,6 +393,63 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.theme_rows(app), [(first, f"* {prompt}"), *rows[1:]])
             self.assertEqual(self.highlighted(app), first)
 
+    async def test_profiles_cannot_overwrite_a_newer_theme_list(self):
+        path = self.state_dir / "theme-list.json"
+        for old_list in (None, b'{"removed":["ayu-dark"],"favorites":["dracula"],"version":1}\n'):
+            with self.subTest(existing_list=old_list is not None):
+                if old_list is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(old_list)
+                self.server.user = "me"
+                async with self.running() as (app, pilot):
+                    await pilot.press("t")
+                    old_rows = self.theme_rows(app)
+                    stale_selection = self.highlighted(app)
+                    assert stale_selection is not None
+                    self.server.user = "second-profile"
+                    async with self.running() as (other, other_pilot):
+                        await other_pilot.press("t", "home")
+                        favorite = self.highlighted(other)
+                        assert favorite is not None
+                        await other_pilot.press("f")
+                        newer_bytes = path.read_bytes()
+                        initial_favorites = ["dracula"] if old_list else []
+                        removed = ["ayu-dark"] if old_list else []
+                        self.assertEqual(json.loads(newer_bytes),
+                                         {"version": 1, "favorites": sorted([*initial_favorites, favorite]),
+                                          "removed": removed})
+
+                    await pilot.press("f")
+                    self.assertEqual(path.read_bytes(), newer_bytes)
+                    self.assertEqual(self.theme_rows(app), old_rows)
+                    self.assertIn("Список тем изменился", self.screenshot_text(app))
+
+                    await pilot.press("escape", "t", "f")
+                    self.assertEqual(json.loads(path.read_bytes()), {
+                        "version": 1,
+                        "favorites": sorted([*initial_favorites, favorite, stale_selection]),
+                        "removed": removed,
+                    })
+
+    async def test_corrupt_theme_list_disables_edits_without_overwrite(self):
+        path = self.state_dir / "theme-list.json"
+        depth = 20_000  # The accelerated decoder has its own stack limit on CPython 3.12+.
+        for kind, content in (
+            ("duplicate", '{"version":1,"favorites":["dracula"],"favorites":[],"removed":[]}'),
+            ("nested", '{"version":1,"favorites":[],"removed":[],"extra":'
+                       + "[" * depth + "0" + "]" * depth + "}"),
+        ):
+            with self.subTest(kind=kind):
+                path.write_text(content)
+                async with self.running() as (app, pilot):
+                    await pilot.press("t")
+                    rows = self.theme_rows(app)
+                    self.assertIn("Не удалось загрузить список тем", self.screenshot_text(app))
+                    await pilot.press("f")
+                    self.assertEqual(self.theme_rows(app), rows)
+                    self.assertEqual(path.read_text(), content)
+
     async def test_navigation_previews_actual_colors_without_jira_or_history_writes(self):
         async with self.running() as (app, pilot):
             await pilot.press("t")
@@ -539,10 +596,14 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.theme, "dracula")
 
     async def test_invalid_preferences_do_not_block_jira_or_get_overwritten(self):
+        depth = 20_000  # The accelerated decoder has its own stack limit on CPython 3.12+.
         for content in ('broken private content', '[]', '{"version":2,"theme":"dracula"}',
                         '{"version":1,"theme":[]}', '{"version":1,"theme":"missing"}',
-                        '{"version":1,"theme":"textual-ansi"}'):
-            with self.subTest(content=content):
+                        '{"version":1,"theme":"textual-ansi"}',
+                        '{"version":1,"theme":"textual-light","theme":"dracula"}',
+                        '{"version":1,"theme":"dracula","extra":'
+                        + "[" * depth + "0" + "]" * depth + "}"):
+            with self.subTest(content=content[:64]):
                 self.preference.write_text(content)
                 async with self.running() as (app, pilot):
                     self.assertEqual(app.theme, "textual-dark")

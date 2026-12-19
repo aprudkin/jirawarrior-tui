@@ -180,6 +180,40 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
             await self.jira.add_to_sprint(self.shown, self.target, "key:me")
         self.assertEqual(len(self.fixture.posts), 1)
 
+    async def test_delayed_membership_blocks_retries_and_other_writes_until_positive_read(self):
+        other = copy.deepcopy(self.fixture.issue)
+        other.update(id="10002", key="ABC-2")
+        self.fixture.other_issues["10002"] = other
+        second = replace(self.shown, id="10002", key="ABC-2")
+        for code, drop in ((202, False), (204, True), (408, False), (503, False)):
+            with self.subTest(code=code, drop=drop):
+                self.fixture.post_status = code
+                self.fixture.drop = drop
+                self.fixture.apply = False
+                self.fixture.issue["fields"]["customfield_123"] = None
+                before = len(self.fixture.posts)
+                with self.assertRaisesRegex(OverviewError, "не подтвердила"):
+                    await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+                for issue in (self.shown, second):
+                    with self.assertRaisesRegex(OverviewError, "предыдущего"):
+                        await self.jira.add_to_sprint(issue, self.target, "key:me")
+                self.fixture.issue["fields"]["customfield_123"] = [{"id": 7}]
+                self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
+                self.assertEqual(len(self.fixture.posts), before + 1)
+
+    async def test_reconciliation_requires_only_unambiguous_sprint_metadata(self):
+        self.fixture.fail_verify = True
+        with self.assertRaisesRegex(OverviewError, "неизвестен"):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.fixture.fail_verify = False
+        sprint = self.fixture.fields[0]
+        self.fixture.fields = [sprint, sprint]
+        with self.assertRaisesRegex(OverviewError, "предыдущего"):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.fixture.fields = [sprint]
+        self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
+        self.assertEqual(len(self.fixture.posts), 1)
+
     async def test_failed_verification_is_unknown_and_next_action_reads_before_post(self):
         self.fixture.fail_verify = True
         with self.assertRaisesRegex(OverviewError, "неизвестен"):
@@ -200,7 +234,13 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
                 for secret in ("secret", "http", "unrelated"):
                     self.assertNotIn(secret, str(raised.exception))
                 self.assertFalse(any("unrelated" in path for _, path, _ in self.fixture.calls))
+        # The 503 may have been issued after the server accepted the request.
+        self.fixture.issue["fields"]["customfield_123"] = [{"id": 7}]
+        self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
+        self.assertEqual(len(self.fixture.posts), before + 1)
+        self.fixture.issue["fields"]["customfield_123"] = None
         self.fixture.apply = True
+        self.fixture.post_status = 204
         self.assertTrue(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
 
     async def test_closed_changed_or_invalid_target_has_no_write(self):

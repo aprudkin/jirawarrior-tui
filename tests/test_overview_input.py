@@ -201,6 +201,65 @@ class OverviewInputTests(OverviewCase):
             await self.settled(app, pilot)
             self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-2"])
 
+    async def test_navigation_and_enter_received_together_open_the_later_row(self):
+        self.server.issues = [issue(1), issue(2)]
+        async with self.running() as (app, pilot):
+            table = app.query_one("#other", IssueTable)
+            table.focus()
+            await pilot.pause()
+            entered, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def block_table():
+                entered.set()
+                await release.wait()
+
+            table.call_later(block_table)
+            try:
+                async with asyncio.timeout(3):
+                    await entered.wait()
+                    app.post_message(Key("down", None))
+                    app.post_message(Key("enter", None))
+                    app.call_later(received.set)
+                    await received.wait()
+            finally:
+                release.set()
+
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-2"])
+
+    async def test_pending_issue_keys_are_cancelled_even_if_focus_returns(self):
+        self.server.issues = [issue(1, [{"id": 1}]), issue(2), issue(3)]
+        self.server.sprint_post_status = 204
+        async with self.running() as (app, pilot):
+            table = app.query_one("#other", IssueTable)
+            sprint = app.query_one("#sprint", IssueTable)
+            app.screen.set_focus(table)
+            await pilot.pause()
+            entered, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def block_table():
+                entered.set()
+                await release.wait()
+
+            table.call_later(block_table)
+            try:
+                async with asyncio.timeout(3):
+                    await entered.wait()
+                    app.post_message(Key("enter", None))
+                    app.post_message(Key("A", "A"))
+                    app.call_later(received.set)
+                    await received.wait()
+                app.screen.set_focus(sprint)
+                app.screen.set_focus(table)
+                table.move_cursor(row=1)
+            finally:
+                release.set()
+
+            await self.settled(app, pilot)
+            self.assertEqual(self.opened, [])
+            self.assertEqual([entry for entry in self.server.requests if entry[0] == "POST"], [])
+            self.assertFalse(app.session.view.sprint_busy)
+
     async def test_ctrl_c_exits_from_the_overview(self):
         async with self.running() as (app, _):
             self.assertIsInstance(app.focused, IssueTable)

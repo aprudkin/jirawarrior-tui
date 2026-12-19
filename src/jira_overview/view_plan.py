@@ -97,7 +97,11 @@ def _issue_cells(item: ReviewItem, *, epic_count: int | None = None,
     if item.unread_comments:
         key.append(f" Comment +{item.unread_comments}", style="bold yellow")
     summary = issue.summary + (f" ({epic_count})" if epic_count is not None else "")
-    updated = issue.updated.astimezone().strftime("%d.%m.%Y") if issue.updated is not None else "—"
+    try:
+        updated = issue.updated.astimezone().strftime("%d.%m.%Y") if issue.updated is not None else "—"
+    except (OverflowError, OSError, ValueError):
+        # A valid UTC instant can fall outside the local calendar's range.
+        updated = "—"
     return key, Text(summary, style=emphasis), Text(issue.status), Text(updated)
 
 

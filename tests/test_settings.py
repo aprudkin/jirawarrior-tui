@@ -259,10 +259,14 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.session.interval, 300)
 
     async def test_corrupt_preference_falls_back_without_overwrite_or_private_error(self):
+        depth = 20_000
         for content in ('private broken content', '[]', '{"version":2,"refresh_seconds":120}',
                         '{"version":1,"refresh_seconds":true}', '{"version":1,"refresh_seconds":4}',
-                        '{"version":1,"refresh_seconds":86401}'):
-            with self.subTest(content=content):
+                        '{"version":1,"refresh_seconds":86401}',
+                        '{"version":1,"refresh_seconds":90,"refresh_seconds":120}',
+                        '{"version":1,"refresh_seconds":120,"extra":'
+                        + "[" * depth + "0" + "]" * depth + "}"):
+            with self.subTest(content=content[:64]):
                 self.preference.write_text(content)
                 async with self.running(interval=600) as (app, pilot):
                     self.assertEqual(app.session.interval, 600)

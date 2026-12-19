@@ -177,8 +177,8 @@ class SprintChoice(ModalScreen[Sprint | None]):
 @dataclass(frozen=True, slots=True)
 class _IssueTarget:
     table: IssueTable
-    version: int
-    shown: Issue | None
+    paint_version: int
+    focus_version: int
 
 
 @dataclass(slots=True)
@@ -186,7 +186,7 @@ class _ProtectedPress:
     widget: FooterKey | Button | OptionList
     offset: Offset
     button: int
-    issue: _IssueTarget | None
+    issue: tuple[_IssueTarget, Issue | None] | None
     option: int | None
     dragged: bool = False
 
@@ -238,7 +238,7 @@ class Overview(App):
             with Vertical(id="overview"):
                 yield Static("Загрузка Jira…", id="connection", markup=False)
                 yield Static("", id="notice", markup=False)
-                yield OverviewPresentation(id="presentation")
+                yield OverviewPresentation(fit_header=self.paint_connection, id="presentation")
             yield ThemePanel(self.available_themes, self._theme_path.with_name("theme-list.json"),
                              id="themes")
             yield SettingsPanel(id="settings")
@@ -458,31 +458,36 @@ class Overview(App):
 
     def _issue_target(self) -> _IssueTarget | None:
         table = self.focused
-        if not isinstance(table, IssueTable):
+        if not isinstance(table, IssueTable) or not table.can_focus:
             return None
-        return _IssueTarget(table, table.paint_version,
-                            self.query_one(OverviewPresentation).selected_issue)
+        return _IssueTarget(table, table.paint_version, table._focus_version)
 
-    def _activate_issue(self, action: str, target: _IssueTarget) -> None:
-        table, shown = target.table, target.shown
-        if (not self.is_running or self.focused is not table or table.paint_version != target.version
-                or not self.check_action(action, ())):
-            return
-        if self.query_one(OverviewPresentation).selected_issue is not shown:
-            return
+    def _is_current_issue_target(self, action: str, target: _IssueTarget) -> bool:
+        table = target.table
+        return (self.is_running and self.focused is table and table.can_focus
+                and table.paint_version == target.paint_version
+                and table._focus_version == target.focus_version
+                and self.check_action(action, ()))
+
+    def _activate_issue(self, action: str, shown: Issue | None) -> None:
         if action == "add_to_sprint":
             if shown is None:
                 self.notify("Сначала выберите задачу в обзоре.", title="Спринт", severity="warning")
             else:
                 self.session.add_to_sprint(shown)
         elif shown is not None:
-            table.post_message(IssueActivated(shown))
+            self.session.open(shown)
+
+    def _activate_queued_issue(self, action: str, target: _IssueTarget) -> None:
+        if self._is_current_issue_target(action, target):
+            self._activate_issue(action, target.table._cursor_issue())
 
     def _queue_issue_action(self, action: str) -> None:
-        # Priority bindings capture the row before Textual forwards the key to a widget.
+        # Remember the view at key receipt, but read its cursor after earlier
+        # movements in the same table queue.
         target = self._issue_target()
         if target is not None:
-            target.table.call_later(self._activate_issue, action, target)
+            target.table.call_later(self._activate_queued_issue, action, target)
 
     def action_add_to_sprint(self):
         self._queue_issue_action("add_to_sprint")
@@ -534,7 +539,8 @@ class Overview(App):
         self._protected_press = None
         if isinstance(event, events.MouseDown):
             if widget is not None:
-                issue = self._issue_target() if event.button == 1 and isinstance(widget, FooterKey) else None
+                target = self._issue_target() if event.button == 1 and isinstance(widget, FooterKey) else None
+                issue = (target, target.table._cursor_issue()) if target is not None else None
                 self._protected_press = _ProtectedPress(widget, offset, event.button, issue, option)
             return widget is not None
 
@@ -543,7 +549,10 @@ class Overview(App):
         if (press.button == event.button == 1 and not press.dragged and press.offset == offset
                 and press.widget is widget and press.option == option):
             if isinstance(widget, FooterKey) and press.issue is not None:
-                self._activate_issue("add_to_sprint", press.issue)
+                target, shown = press.issue
+                if (self._is_current_issue_target("add_to_sprint", target)
+                        and target.table._cursor_issue() is shown):
+                    self._activate_issue("add_to_sprint", shown)
             elif isinstance(widget, Button):
                 widget.action_press()
             elif (isinstance(widget, OptionList) and not widget.disabled
@@ -566,12 +575,13 @@ class Overview(App):
             return
         if view.snapshot is not None:
             self.query_one(OverviewPresentation).present(view.items)
-        self.paint_connection()
         notice = self.query_one("#notice", Static)
         message = (view.recovery_notice or view.sprint_notice or view.open_notice or
                    ("P — найти другой экземпляр и предложить завершение" if view.profile_busy else ""))
-        notice.update(message)
-        notice.display = bool(message)
+        if notice.content != message:
+            notice.update(message)
+            notice.display = bool(message)
+        self.paint_connection()
 
     def animate_refresh(self):
         if self.session.view.refreshing:
@@ -581,22 +591,53 @@ class Overview(App):
         view = self.session.view
         if view.closed or not self.is_mounted or not self.is_running:
             return
-        if view.display_name is not None:
+        account = f"Jira Warrior: {view.display_name}" if view.display_name is not None else None
+        if account is not None:
             freshness = (f"УСТАРЕЛО: {view.updated_at} | {view.refresh_error}"
                          if view.refresh_error else f"Обновлено {view.updated_at}")
-            status = Text(f"Jira Warrior: {view.display_name} | {freshness}")
+            status = Text(f"{account} | {freshness}")
         elif view.refresh_error:
             status = Text(f"НЕТ УСПЕШНОЙ ЗАГРУЗКИ | {view.refresh_error}")
         else:
             status = Text("Загрузка Jira…")
+        suffix = Text()
         if view.refreshing:
-            status.append(" | ")
             frame = self._refresh_spinner.render(time.monotonic())
             assert isinstance(frame, Text)
-            status.append_text(frame)
+            suffix.append(" | ").append_text(frame)
         elif view.next_refresh_at is not None:
-            status.append(f" | Следующее обновление {view.next_refresh_at}")
-        self.query_one("#connection", Static).update(status)
+            suffix.append(f" | Следующее обновление {view.next_refresh_at}")
+        status.append_text(suffix)
+
+        connection = self.query_one("#connection", Static)
+        size = self.query_one("#overview", Vertical).size
+        if size.width:
+            notice = self.query_one("#notice", Static)
+            tasks = self.query_one(OverviewPresentation)
+            available = size.height - tasks.minimum_height
+            notice_height = (notice.get_content_height(size, self.screen.size, size.width)
+                             if notice.display else 0)
+            # Reserve at least one line for each message that exists, giving
+            # any extra lines to the operation outcome before connection details.
+            notice_lines = min(4, notice_height, max(1, available - 1))
+            status_lines = min(4, max(1, available - notice_lines))
+            notice.styles.max_height = max(1, notice_lines)
+            connection.styles.max_height = status_lines
+
+            clipped = len(status.wrap(self.console, size.width)) > status_lines
+            tooltip = status if clipped else None
+            if connection.tooltip != tooltip:
+                connection.tooltip = tooltip
+            notice_tooltip = notice.visual if notice_height > notice_lines else None
+            if notice.tooltip != notice_tooltip:
+                notice.tooltip = notice_tooltip
+            if clipped and account is not None:
+                # A long account name must not hide a refresh failure.
+                primary = (f"УСТАРЕЛО: {view.refresh_error} | {account} | {view.updated_at}"
+                           if view.refresh_error else f"Обновлено {view.updated_at} | {account}")
+                status = Text(primary).append_text(suffix)
+        if connection.content != status:
+            connection.update(status)
 
     def on_issue_activated(self, event: IssueActivated):
         if not self._panel_open:
