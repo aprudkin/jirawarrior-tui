@@ -476,7 +476,7 @@ class Overview(App):
             else:
                 self.session.add_to_sprint(shown)
         elif shown is not None:
-            self.session.open(shown)
+            self.post_message(IssueActivated(shown))
 
     def _activate_queued_issue(self, action: str, target: _IssueTarget) -> None:
         if self._is_current_issue_target(action, target):
