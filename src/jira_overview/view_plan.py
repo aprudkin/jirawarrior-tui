@@ -102,7 +102,15 @@ def _issue_cells(item: ReviewItem, *, epic_count: int | None = None,
     except (OverflowError, OSError, ValueError):
         # A valid UTC instant can fall outside the local calendar's range.
         updated = "—"
-    return key, Text(summary, style=emphasis), Text(issue.status), Text(updated)
+    return (key, Text(summary, style=emphasis, no_wrap=True, overflow="ellipsis"),
+            Text(issue.status), Text(updated))
+
+
+def fit_summary_width(widths: tuple[int, ...], available: int) -> int:
+    """Fit the title in unpadded cells, or scroll if even an ellipsis won't fit."""
+    ticket, summary, status, updated = widths
+    remaining = available - ticket - status - updated
+    return min(summary, remaining) if remaining > 0 else summary
 
 
 @dataclass(frozen=True)

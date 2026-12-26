@@ -6,10 +6,19 @@ from datetime import UTC, datetime, timedelta, timezone
 from rich.text import Text
 from support.items import review_item
 
-from jira_overview.view_plan import build_plan
+from jira_overview.view_plan import build_plan, fit_summary_width
 
 
 class ViewPlanTests(unittest.TestCase):
+    def test_summary_uses_remaining_cells_until_scrolling_is_unavoidable(self):
+        plan = build_plan((review_item(1, summary="界" * 20, updated=datetime(2026, 1, 1, tzinfo=UTC)),))
+        widths = plan.column_widths
+        fixed = Text("DEMO-1In Progress01.01.2026").cell_len
+        self.assertEqual(fit_summary_width(widths, fixed + 50), 40)
+        self.assertEqual(fit_summary_width(widths, fixed + 17), 17)
+        self.assertEqual(fit_summary_width(widths, fixed + 1), 1)
+        self.assertEqual(fit_summary_width(widths, fixed), 40)
+
     def test_local_calendar_overflow_keeps_the_issue_and_its_sort_order(self):
         class EasternDateTime(datetime):
             def astimezone(self, tz=None):

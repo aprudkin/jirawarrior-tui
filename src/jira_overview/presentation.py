@@ -11,11 +11,12 @@ from textual.containers import Vertical
 from textual.coordinate import Coordinate
 from textual.geometry import Region
 from textual.message import Message
+from textual.strip import Strip
 from textual.widgets import DataTable, Input, Static
 
 from .core import Issue
 from .session import ReviewItem
-from .view_plan import _COLUMN_LABELS, build_plan
+from .view_plan import _COLUMN_LABELS, build_plan, fit_summary_width
 
 
 class IssueActivated(Message):
@@ -105,6 +106,33 @@ class IssueTable(DataTable):
         if presentation is not None:
             self.call_after_refresh(presentation.fit_sprint_area)
 
+    def _fit_summary(self, width: int) -> None:
+        column = self.ordered_columns[1]
+        if column.width == width:
+            return
+        # Textual 6.6 caches cells without their width. All rows are one line,
+        # so updating the virtual width needs no row measurement or repaint of data.
+        column.width = width
+        self._clear_caches()
+        self._update_dimensions(())
+        self.refresh(layout=True)
+
+    def _render_line(self, y: int, x1: int, x2: int, base_style: Style) -> Strip:
+        line = super()._render_line(y, x1, x2, base_style)
+        visible = self.scrollable_size.width
+        if self.virtual_size.width <= visible or not self.columns:
+            return line
+
+        # DataTable only freezes leading columns. Crop the original last cell
+        # separately so its highlight and mouse target survive horizontal scroll.
+        date_width = self.ordered_columns[-1].get_render_width(self)
+        start = self.virtual_size.width - date_width
+        left = max(0, visible - date_width)
+        if visible < date_width:
+            start += self.cell_padding
+        date = super()._render_line(y, start, self.virtual_size.width, base_style)
+        return Strip.join((line.crop(0, left), date.crop(0, visible - left)))
+
     def _cursor_issue(self) -> Issue | None:
         return self.shown[self._key_at(self.cursor_row)] if self.row_count else None
 
@@ -170,6 +198,7 @@ class OverviewPresentation(Vertical):
         self._fit_header = fit_header
         self.epic_mode = False
         self._items: tuple[ReviewItem, ...] | None = None
+        self._natural_widths: tuple[int, ...] = ()
         self._suspended = False
         self._filter_query = ""
         self._filter_table: IssueTable | None = None
@@ -330,6 +359,8 @@ class OverviewPresentation(Vertical):
     def on_mount(self) -> None:
         for table in self.query(IssueTable):
             table.add_columns(*_COLUMN_LABELS)
+            self.watch(table, "show_vertical_scrollbar", self.on_resize, init=False)
+            self.watch(table, "show_horizontal_scrollbar", self.on_resize, init=False)
         self.query_one("#sprint", IssueTable).focus()
         if self._items is not None:
             self._paint()
@@ -354,9 +385,23 @@ class OverviewPresentation(Vertical):
         return (filter_height + 2 + self._table_minimum_height(sprint)
                 + max(4, 1 + self._table_minimum_height(other)))
 
+    def _summary_width(self, tables: list[IssueTable]) -> int:
+        # Align the pinned date even when just one area scrolls vertically.
+        gutter = "stable" if any(t.show_vertical_scrollbar for t in tables) else "auto"
+        for table in tables:
+            table.styles.scrollbar_gutter = gutter
+        available = min(t.scrollable_size.width - 2 * t.cell_padding * len(self._natural_widths)
+                        for t in tables)
+        return fit_summary_width(self._natural_widths, available)
+
     def fit_sprint_area(self) -> None:
         if not self.is_running:
             return
+        if self._natural_widths:
+            tables = self._visible_tables()
+            width = self._summary_width(tables)
+            for table in tables:
+                table._fit_summary(width)
         if self._fit_header is not None:
             self._fit_header()
         if self.epic_mode:
@@ -395,6 +440,10 @@ class OverviewPresentation(Vertical):
                      and isinstance(focused, IssueTable) else None)
         selected = preferred._cursor_issue() if preferred is not None else None
         plan = build_plan(self._items, epic_mode=self.epic_mode, query=self._filter_query)
+        self._natural_widths = plan.column_widths
+        # Avoid flashing the full-width table on every filter edit or refresh.
+        widths = list(plan.column_widths)
+        widths[1] = self._summary_width(self._visible_tables())
         for table in self.query(IssueTable):
             table.paint_version += 1  # Invalidate queued clicks, even on a now-hidden table.
         for planned in plan.tables:
@@ -402,7 +451,7 @@ class OverviewPresentation(Vertical):
             old_row = table.cursor_row
             old_issue = table._cursor_issue()
             table.clear(columns=True)
-            for label, width in zip(_COLUMN_LABELS, plan.column_widths, strict=True):
+            for label, width in zip(_COLUMN_LABELS, widths, strict=True):
                 table.add_column(label, width=width)
             table.shown = {issue.id: issue for issue, _ in planned.rows}
             self.query_one(f"#{planned.area}-heading", Static).update(planned.heading)
