@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 import unicodedata
@@ -82,7 +83,7 @@ async def _load_bounded(keys: Collection[str], load: Callable[[str], Awaitable[N
     try:
         await asyncio.gather(*tasks)
     finally:
-        # No reads may outlive a failed or cancelled snapshot.
+        # No reads may outlive a failed or cancelled operation.
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -141,6 +142,16 @@ class Snapshot:
     active_sprints: tuple[Sprint, ...] = ()
 
 
+# GreenHopper puts the ID first. Later fields include unescaped free text,
+# so a second ID-like assignment cannot be disambiguated safely.
+_LEGACY_SPRINT = re.compile(
+    r"(?:com\.atlassian\.(?:greenhopper\.service\.sprint\.)?)?Sprint(?:@[0-9a-fA-F]+)?"
+    r"\[id=([0-9]+),(?:rapidViewId=[0-9]+,)?state=[A-Za-z]+(?:,[A-Za-z]+=.*)?\]",
+    re.DOTALL,
+)
+_EXTRA_SPRINT_ID = re.compile(r"\bid\s*=", re.IGNORECASE)
+
+
 def _sprint_ids(values: object) -> list[str]:
     """Server/DC memberships use objects or legacy GreenHopper strings."""
     if values is None:
@@ -154,8 +165,8 @@ def _sprint_ids(values: object) -> list[str]:
             if type(sid) is int:
                 sid = str(sid)
         elif isinstance(sprint, str):
-            match = re.search(r"\bid=(\d+)(?:,|\])", sprint)
-            if match is None:
+            match = _LEGACY_SPRINT.fullmatch(sprint)
+            if match is None or _EXTRA_SPRINT_ID.search(sprint, match.end(1)):
                 raise ValueError()
             sid = match[1]
         else:
@@ -225,7 +236,7 @@ class Jira:
         if code != 200:
             raise OverviewError(f"Ошибка Jira HTTP {code}; последний обзор сохранён.")
         try:
-            return response.json()
+            return response.json(object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError):
             raise OverviewError("Jira вернула некорректный JSON; обновление отклонено.") from None
 
@@ -425,7 +436,7 @@ class Jira:
         await _load_bounded(issue_ids, load)
         return result
 
-    async def _sprint_issue_state(self, issue: Issue, expected_user: str) -> list[tuple[str, str]]:
+    async def _sprint_issue_state(self, issue: Issue, expected_user: str) -> dict[str, str]:
         # The standard custom field includes ALL active/future memberships,
         # unlike Agile's single `sprint` object. Never infer backlog from absence.
         try:
@@ -440,10 +451,12 @@ class Jira:
                 raise OverviewError("Эпики и подзадачи нельзя добавлять в спринт.")
             if fields.get("parent") is not None:
                 raise OverviewError("Эпики и подзадачи нельзя добавлять в спринт.")
-            memberships = []
-            for sid in _sprint_ids(fields[sprint_field]):
-                state, _ = await self._sprint_state(sid)
-                memberships.append((sid, state))
+            memberships: dict[str, str] = {}
+
+            async def load_sprint(sid: str):
+                memberships[sid], _ = await self._sprint_state(sid)
+
+            await _load_bounded(set(_sprint_ids(fields[sprint_field])), load_sprint)
             # Check the actor after all potentially slow metadata reads, just
             # before POST. An account change must also block future attempts.
             if identity(await self.get("/rest/api/2/myself")) != expected_user:
@@ -485,6 +498,16 @@ class Jira:
 
     async def add_to_sprint(self, shown: Issue, target: Sprint, expected_user: str) -> bool:
         """Verify eligibility and the acting account before the only POST, then read back membership."""
+        try:
+            async with asyncio.timeout(120):
+                return await self._add_to_sprint(shown, target, expected_user)
+        except TimeoutError:
+            if self._unverified_sprint_issue is not None:
+                raise OverviewError("Истекло время ожидания. Результат добавления неизвестен; "
+                                    "новые записи заблокированы до сверки.") from None
+            raise OverviewError("Истекло время проверки; запись не отправлена.") from None
+
+    async def _add_to_sprint(self, shown: Issue, target: Sprint, expected_user: str) -> bool:
         if (not re.fullmatch(r"[0-9]+", shown.id)
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+", shown.key)
                 or not re.fullmatch(r"[0-9]+", target.id)
@@ -505,11 +528,12 @@ class Jira:
         if state != "active" or name != target.name:
             raise OverviewError("Целевой спринт больше не активен или изменился.")
         memberships = await self._sprint_issue_state(shown, expected_user)
-        if (target.id, "active") in memberships:
+        if target.id in memberships:
+            if memberships[target.id] != "active":
+                raise OverviewError("Целевой спринт больше не активен.")
             return False
-        for _, membership_state in memberships:
-            if membership_state in ("active", "future"):
-                raise OverviewError("Задача уже находится в другом активном или будущем спринте.")
+        if any(state in ("active", "future") for state in memberships.values()):
+            raise OverviewError("Задача уже находится в другом активном или будущем спринте.")
         try:
             if time.monotonic() < self.retry_at:
                 raise RateLimited(self.retry_at - time.monotonic())
@@ -522,7 +546,8 @@ class Jira:
             )
         except httpx.HTTPError:
             response = None
-        if (response is not None and 300 <= response.status_code < 500
+        # A redirect can follow a committed write. Ignore Location and verify by ID.
+        if (response is not None and 400 <= response.status_code < 500
                 and response.status_code != 408):
             self._unverified_sprint_issue = None
             code = response.status_code
@@ -532,8 +557,6 @@ class Jira:
                 raise OverviewError("Недостаточно прав Jira (403).")
             if code == 429:
                 self._rate_limit(response)
-            if 300 <= code < 400:
-                raise OverviewError("Перенаправление Jira отклонено; проверьте адрес конфигурации.")
             raise OverviewError(f"Ошибка Jira HTTP {code}; результат операции не подтверждён.")
         try:
             added = await self._verify_membership(shown.id, target.id)
@@ -574,12 +597,25 @@ def _unique_keys(pairs):
     return result
 
 
-def read_json(path: Path) -> Any:
+def read_json_bytes(path: Path) -> bytes:
+    """Check the opened file without waiting for a writer if it is a FIFO."""
+    with open(path, "rb", opener=lambda name, flags: os.open(
+            name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("Ожидался обычный файл.")
+        return stream.read()
+
+
+def decode_json(raw: bytes) -> Any:
     """Reject ambiguous or excessively nested local state before any rewrite."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
     except RecursionError:
         raise ValueError("Слишком глубокая вложенность JSON.") from None
+
+
+def read_json(path: Path) -> Any:
+    return decode_json(read_json_bytes(path))
 
 
 class State:
@@ -598,10 +634,12 @@ class State:
                 fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ProfileBusy(directory / (profile + ".lock")) from None
-            if self.path.exists():
+            try:
                 data = read_json(self.path)
-                self.validate(data)
-                self.data = data
+            except FileNotFoundError:
+                return
+            self.validate(data)
+            self.data = data
         except OverviewError:
             self.close()
             raise

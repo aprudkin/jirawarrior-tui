@@ -1,18 +1,22 @@
 """Sprint action through the session and real HTTP/Textual boundaries."""
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from httpx import Response
 from textual.events import Key, MouseDown, MouseMove, MouseUp
-from textual.widgets import Button, Footer, Input, OptionList
+from textual.widgets import Button, Footer, Input, OptionList, Static
 from textual.widgets._footer import FooterKey
 
 from jira_overview.app import Overview, SprintChoice
-from jira_overview.core import Jira, Sprint
+from jira_overview.core import Jira, OverviewError, ProfileBusy, Sprint, State
 from jira_overview.presentation import IssueTable
 from jira_overview.session import ReviewSession
 from support.jira import Server, TOKEN, comment, issue
+from support.overview import OverviewCase
 
 
 class SprintTests(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +55,49 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
     @property
     def posts(self):
         return [entry for entry in self.server.requests if entry[0] == "POST"]
+
+    async def test_only_structural_legacy_membership_allows_a_write(self):
+        jira = self.jira()
+        self.addAsyncCleanup(jira.close)
+        snapshot = await jira.snapshot()
+        shown = next(item for item in snapshot.issues if item.id == "2")
+        target = snapshot.active_sprints[0]
+        fields = self.server.issues[1]["fields"]
+        for value in ("Other[id=3,state=CLOSED]", "Sprint@a[state=CLOSED,name=old id=3]",
+                      "Sprint@a[id=3,state=CLOSED,id=2]", "Sprint@a[id=3,state=CLOSED,name=old id=2]"):
+            with self.subTest(value=value):
+                fields["customfield_123"] = [value]
+                with self.assertRaises(OverviewError):
+                    await jira.add_to_sprint(shown, target, snapshot.user_id)
+                self.assertEqual(self.posts, [])
+
+        fields["customfield_123"] = [
+            "com.atlassian.greenhopper.service.sprint.Sprint@abc[id=3,rapidViewId=5,state=CLOSED,name=[Team] Old]"]
+        self.assertTrue(await jira.add_to_sprint(shown, target, snapshot.user_id))
+        self.assertEqual([entry[2] for entry in self.posts], [{"issues": ["2"]}])
+
+    async def test_ambiguous_legacy_readback_keeps_other_writes_blocked(self):
+        self.server.issues.append(issue(4))
+        jira = self.jira()
+        self.addAsyncCleanup(jira.close)
+        snapshot = await jira.snapshot()
+        shown, other = (item for item in snapshot.issues if item.id in ("2", "4"))
+        target = snapshot.active_sprints[0]
+        self.server.sprint_post_status = 503
+        with self.assertRaises(OverviewError):
+            await jira.add_to_sprint(shown, target, snapshot.user_id)
+
+        self.server.sprint_post_status = 204
+        fields = self.server.issues[1]["fields"]
+        for value in ("Sprint@a[state=ACTIVE,name=plan id=1]", "Sprint@a[id=1,state=ACTIVE,id=3]"):
+            with self.subTest(value=value):
+                fields["customfield_123"] = [value]
+                with self.assertRaisesRegex(OverviewError, "предыдущего"):
+                    await jira.add_to_sprint(other, target, snapshot.user_id)
+
+        fields["customfield_123"] = ["Sprint@abc[id=1,state=ACTIVE]"]
+        self.assertFalse(await jira.add_to_sprint(shown, target, snapshot.user_id))
+        self.assertEqual([entry[2] for entry in self.posts], [{"issues": ["2"]}])
 
     async def test_session_adds_then_refreshes_without_acknowledging_markers(self):
         session = self.session()
@@ -181,6 +228,38 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_until(lambda: bool(self.posts) and not app.session.view.sprint_busy)
             self.assertEqual([entry[2] for entry in self.posts], [{"issues": ["3"]}])
 
+    async def test_batched_area_switch_never_activates_the_previous_issue(self):
+        app = self.app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await self.wait_until(lambda: app.snapshot is not None and not app.refreshing)
+            await pilot.press("/", *"task", "enter")
+            other = app.query_one("#other", IssueTable)
+            sprint = app.query_one("#sprint", IssueTable)
+            for switch in ("tab", "shift+tab"):
+                for action in ("enter", "A"):
+                    with self.subTest(switch=switch, action=action):
+                        await pilot.press("tab")
+                        self.assertIs(app.focused, other)
+                        release, received = asyncio.Event(), asyncio.Event()
+                        # Hold the eligible row's queue until the app has received both keys.
+                        other.call_later(release.wait)
+                        try:
+                            app.post_message(Key(switch, None))
+                            app.post_message(Key(action, "A" if action == "A" else None))
+                            app.call_later(received.set)
+                            await asyncio.wait_for(received.wait(), 3)
+                            self.assertIs(app.focused, sprint)
+                        finally:
+                            release.set()
+                        await pilot.pause()
+                        await self.wait_until(lambda: not app.opening and not app.session.view.sprint_busy)
+                        if action == "enter":
+                            self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-1"])
+                            self.opened.clear()
+                        else:
+                            self.assertIn("уже", app.session.view.sprint_notice or "")
+                        self.assertEqual(self.posts, [])
+
     async def test_sprint_keys_received_before_refresh_cannot_write_after_repaint(self):
         app = self.app()
         async with app.run_test(size=(100, 30)) as pilot:
@@ -308,6 +387,36 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(table.shown[table._key_at(table.cursor_row)].id, "2")
             self.assertEqual(app.query_one("#summary-filter", Input).value, "Unique")
 
+    async def test_post_redirect_blocks_writes_until_membership_confirmed_by_id(self):
+        self.server.sprint_post_status = 303
+        self.server.issues.append(issue(3))
+        jira = self.jira()
+        self.addAsyncCleanup(jira.close)
+        snapshot = await jira.snapshot()
+        shown = {item.id: item for item in snapshot.issues}
+        target, = snapshot.active_sprints
+
+        with self.assertRaisesRegex(OverviewError, "не подтвердила"):
+            await jira.add_to_sprint(shown["2"], target, snapshot.user_id)
+        after_post = self.server.requests.index(self.posts[0]) + 1
+        self.assertIn(("GET", "/rest/api/2/issue/2"),
+                      [req[:2] for req in self.server.requests[after_post:]])
+        for iid in ("2", "3"):
+            before = len(self.server.requests)
+            with self.assertRaisesRegex(OverviewError, "предыдущего"):
+                await jira.add_to_sprint(shown[iid], target, snapshot.user_id)
+            self.assertIn(("GET", "/rest/api/2/issue/2"),
+                          [req[:2] for req in self.server.requests[before:]])
+
+        self.server.issues[1]["key"] = "MOVED-2"
+        self.server.issues[1]["fields"]["customfield_123"] = [{"id": 1}]
+        self.assertFalse(await jira.add_to_sprint(shown["2"], target, snapshot.user_id))
+        # Losing that membership later must not revive the resolved write.
+        self.server.issues[1]["fields"]["customfield_123"] = None
+        self.assertFalse(await jira.add_to_sprint(shown["1"], target, snapshot.user_id))
+        self.assertEqual([post[2] for post in self.posts], [{"issues": ["2"]}])
+        self.assertNotIn("/post-redirect", [req[1] for req in self.server.requests])
+
     async def test_denial_and_refresh_failure_keep_last_snapshot(self):
         session = self.session()
         await session.start()
@@ -330,6 +439,88 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("403", session.view.refresh_error)
         self.assertIs(session.view.snapshot, before)
         self.assertEqual(len(self.posts), 2)
+
+    async def test_history_reads_are_unique_and_bounded_after_the_target_check(self):
+        jira = self.jira()
+        self.addAsyncCleanup(jira.close)
+        shown = next(i for i in (await jira.snapshot()).issues if i.id == "2")
+        self.server.requests.clear()
+        self.server.sprint_states.update(dict.fromkeys(range(2, 9), "closed"))
+        self.server.issues[1]["fields"]["customfield_123"] = [
+            *({"id": sid} for sid in range(1, 9)), "Sprint[id=1,state=active]", {"id": "2"}]
+        get = jira.get
+        gate = asyncio.Event()
+        active = peak = 0
+
+        async def delayed_get(path, params=None):
+            nonlocal active, peak
+            if "/sprint/" not in path or not self.server.requests:
+                return await get(path, params)
+            active += 1
+            peak = max(active, peak)
+            if active == 4:
+                gate.set()
+            try:
+                await gate.wait()
+                return await get(path, params)
+            finally:
+                active -= 1
+
+        with patch.object(jira, "get", delayed_get):
+            added = await asyncio.wait_for(jira.add_to_sprint(shown, Sprint("1", "Sprint 1"), "key:me"), 5)
+        self.assertFalse(added)
+        self.assertEqual(peak, 4)
+        reads = [path for method, path, *_ in self.server.requests if method == "GET" and "/sprint/" in path]
+        self.assertEqual(reads[0], "/rest/agile/1.0/sprint/1")
+        self.assertCountEqual(reads[1:], [f"/rest/agile/1.0/sprint/{sid}" for sid in range(1, 9)])
+        self.assertFalse(self.posts)
+
+    async def test_deadline_releases_busy_and_only_an_uncertain_write_requires_reconciliation(self):
+        session = self.session()
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        before = session.view.snapshot
+        shown = next(item.issue for item in session.view.items if item.issue.id == "2")
+        timeout = asyncio.timeout
+
+        async def expire_during_get():
+            # Expire the full-cycle deadline only once the loopback GET is stalled.
+            deadline = timeout(None)
+            self.server.request_started.clear()
+            self.server.request_release.clear()
+            try:
+                with patch.object(asyncio, "timeout", lambda delay: deadline if delay == 120 else timeout(delay)):
+                    session.add_to_sprint(shown)
+                    self.assertTrue(await asyncio.to_thread(self.server.request_started.wait, 2))
+                    self.assertTrue(session.view.sprint_busy)
+                    deadline.reschedule(0)
+                    await self.wait_until(lambda: not session.view.sprint_busy)
+            finally:
+                self.server.request_gate = False
+                self.server.request_release.set()
+            self.assertIs(session.view.snapshot, before)
+
+        self.server.request_gate = True
+        await expire_during_get()
+        self.assertIn("не отправлена", session.view.sprint_notice or "")
+        self.assertFalse(self.posts)
+
+        self.server.sprint_post_status = 202
+        self.server.sprint_post_gate_readback = True
+        await expire_during_get()
+        self.assertIn("заблокированы", session.view.sprint_notice or "")
+        self.assertEqual(len(self.posts), 1)
+        self.server.sprint_post_gate_readback = False
+        session.add_to_sprint(shown)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertIn("предыдущего", session.view.sprint_notice or "")
+        self.assertEqual(len(self.posts), 1)
+
+        self.server.issues[1]["fields"]["customfield_123"] = [{"id": 1}]
+        session.add_to_sprint(shown)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertIn("уже", session.view.sprint_notice or "")
+        self.assertEqual(len(self.posts), 1)
 
     async def test_session_serializes_write_refresh_and_exit(self):
         session = self.session()
@@ -378,6 +569,88 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.server.request_gate = False
             self.server.request_release.set()
+
+    async def test_target_closes_between_target_and_membership_reads_without_post(self):
+        session = self.session()
+        await session.start()
+        await self.wait_until(lambda: not session.view.refreshing)
+        shown = next(item.issue for item in session.view.items if item.issue.id == "2")
+        self.server.issues[1]["fields"]["customfield_123"] = [{"id": 1}]
+        self.server.close_sprint_after_get = 1
+        session.add_to_sprint(shown)
+        await self.wait_until(lambda: not session.view.sprint_busy)
+        self.assertEqual(self.posts, [])
+        self.assertIn("Целевой спринт больше не активен", session.view.sprint_notice or "")
+
+    async def test_exit_after_sprint_post_was_sent(self):
+        await self._assert_exit_during_sprint_request("POST", "/rest/agile/1.0/sprint/1/issue")
+
+    async def test_exit_during_sprint_membership_get(self):
+        await self._assert_exit_during_sprint_request("GET", "/rest/api/2/issue/2",
+                                                     fields="customfield_123")
+
+    async def _assert_exit_during_sprint_request(self, method, path, *, fields=None):
+        jira = self.jira()
+        directory = Path(self.temp.name)
+        ready, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        entered: asyncio.Future[asyncio.Task] = asyncio.get_running_loop().create_future()
+        notifications = []
+
+        def changed():
+            view = session.view
+            notifications.append(view)
+            if view.snapshot is not None and not view.refreshing:
+                ready.set()
+
+        async def hold_response(response: Response):
+            # The loopback server has received the request, but Jira has not
+            # processed the reply. The fields filter excludes the preflight GET.
+            request = response.request
+            if (entered.done() or request.method != method or request.url.path != "/jira" + path
+                    or request.url.params.get("fields") != fields):
+                return
+            operation = asyncio.current_task()
+            assert operation is not None
+            entered.set_result(operation)
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+                raise
+
+        jira.client.event_hooks["response"].append(hold_response)
+        session = ReviewSession(jira, directory, 3600, self.browser, changed)
+        self.addAsyncCleanup(session.aclose)
+        closing = None
+        expected_post = [("/rest/agile/1.0/sprint/1/issue", {"issues": ["2"]})]
+        try:
+            await session.start()
+            await asyncio.wait_for(ready.wait(), 5)
+            shown = next(item.issue for item in session.view.items if item.issue.id == "2")
+            user = session.view.user_id
+            assert user is not None
+            session.add_to_sprint(shown)
+            operation = await asyncio.wait_for(entered, 5)
+            self.assertEqual([(entry[1], entry[2]) for entry in self.posts], expected_post)
+            notifications.clear()
+
+            closing = asyncio.create_task(session.aclose())
+            await asyncio.wait_for(cancelling.wait(), 5)
+            with self.assertRaises(ProfileBusy):
+                State(directory, jira.url, user).close()
+            self.assertFalse(closing.done())
+        finally:
+            release.set()
+            if closing is not None:
+                await asyncio.wait_for(closing, 5)
+
+        self.assertTrue(operation.done())
+        State(directory, jira.url, user).close()
+        self.assertTrue(session.view.closed)
+        self.assertFalse(session.view.sprint_busy)
+        self.assertEqual(notifications, [])
+        self.assertEqual([(entry[1], entry[2]) for entry in self.posts], expected_post)
 
     async def test_no_active_sprint_has_message_and_no_post(self):
         self.server.sprint_states[1] = "closed"
@@ -452,6 +725,38 @@ class SprintTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.session.view.sprint_choices)
             self.assertEqual(self.posts, [])
             self.assertIs(app.focused, app.query_one("#other", IssueTable))
+
+
+class SprintNoticeTests(OverviewCase):
+    async def test_a_during_open_does_not_hide_browser_or_save_failure(self):
+        self.server.sprint_post_status = 204
+        async with self.running() as (app, pilot):
+            self.server.issues[1]["comments"].append(comment(21))
+            await self.refresh(app, pilot)
+            await pilot.press("tab")
+            path = next(self.state_dir.glob("*.json"))
+            before = path.read_bytes()
+            notice = app.query_one("#notice", Static)
+            for accepted, error in (
+                (False, "Браузер не принял ссылку; отметки сохранены."),
+                (True, "Не удалось сохранить отметки на диск; изменения НЕ сохранены."),
+            ):
+                with self.subTest(browser_accepted=accepted):
+                    self.browser_ok = accepted
+                    self.browser_gate = asyncio.Event()
+                    await pilot.press("enter")
+                    self.assertTrue(app.opening)
+                    await pilot.press("A")
+                    self.assertIn("Дождитесь", self.notice(app))
+                    with patch("jira_overview.core.os.replace", side_effect=OSError()) if accepted else nullcontext():
+                        self.browser_gate.set()
+                        await self.settled(app, pilot)
+                    self.assertIsNone(app.session.view.sprint_notice)
+                    self.assertTrue(notice.display)
+                    self.assertEqual(notice.content, error)
+                    self.assert_row_highlight(app, "other", 0, unread=1)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertFalse(any(method == "POST" for method, *_ in self.server.requests))
 
 
 if __name__ == "__main__":

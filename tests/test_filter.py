@@ -5,7 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from textual.events import Key, MouseDown, MouseUp
 from textual.widgets import Input, OptionList, Static
+from textual.widgets._footer import FooterKey
 
 from jira_overview.app import Overview
 from jira_overview.core import Jira
@@ -69,6 +71,37 @@ class FilterTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("backspace", "backspace")
             self.assertEqual(self.keys(app, "sprint"), ["DEMO-1", "DEMO-4"])
             self.assertEqual(self.keys(app, "other"), ["DEMO-2", "DEMO-3"])
+
+    async def test_batched_typing_backspace_and_clear_keep_the_latest_selection(self):
+        self.server.issues = [issue(1, [{"id": 1}], summary="APIx"),
+                              issue(2, [{"id": 1}], summary="API"),
+                              issue(3, summary="Other work")]
+        async with self.running() as (app, pilot):
+            sprint = app.query_one("#sprint", IssueTable)
+            editor = app.query_one("#summary-filter", Input)
+            presentation = app.query_one(OverviewPresentation)
+            await pilot.press("down", "/")
+            for character in "apix":
+                app.post_message(Key(character, character))
+            app.post_message(Key("backspace", None))
+            await pilot.pause()
+            self.assertEqual(editor.value, "api")
+            self.assertEqual(self.keys(app, "sprint"), ["DEMO-1", "DEMO-2"])
+            self.assertEqual(self.keys(app, "other"), [])
+            await pilot.press("enter")
+            self.assertIs(presentation.selected_issue, sprint.shown["2"])
+
+            await pilot.press("/")
+            version = sprint.paint_version
+            # Clear before the narrower query's Changed reaches the presentation.
+            editor.value = "apix"
+            presentation.action_clear_filter()
+            await pilot.pause()
+            self.assertEqual(sprint.paint_version, version + 1)
+            self.assertEqual(self.keys(app, "sprint"), ["DEMO-1", "DEMO-2"])
+            self.assertEqual(self.keys(app, "other"), ["DEMO-3"])
+            self.assertIs(app.focused, sprint)
+            self.assertIs(presentation.selected_issue, sprint.shown["2"])
 
     async def test_casefold_literal_summary_only_and_clear_empty_state(self):
         self.server.issues = [issue(1, [{"id": 1}], summary="Есть ошибка API"),
@@ -284,14 +317,22 @@ class FilterTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(app.focused, editor)
             self.assertGreater(app.query_one("#sprint", IssueTable).size.height, 1)
             self.assertGreater(app.query_one("#other", IssueTable).size.height, 1)
-            # Footer actions can open a panel even when a letter key is input text.
-            app.action_toggle_themes()
-            app.session.refresh()
-            await self.settled(app, pilot)
-            self.assertIs(app.focused, app.query_one("#theme-list", OptionList))
-            await pilot.press("escape")
-            self.assertIs(app.focused, editor)
-            self.assertEqual(editor.value, "api")
+            for action, panel in (("toggle_themes", "#theme-list"),
+                                  ("toggle_settings", "#settings-list")):
+                key = next(key for key in app.query(FooterKey) if key.action == action)
+                # Pilot.click bypasses App.on_event, where real Footer presses are routed.
+                point = key.region.offset
+                self.assertIs(app.get_widget_at(*point)[0], key)
+                for event in (MouseDown, MouseUp):
+                    app.post_message(event(None, *point, 0, 0, 1, shift=False, meta=False, ctrl=False))
+                await pilot.pause()
+                self.assertIs(app.focused, app.query_one(panel, OptionList))
+                app.session.refresh()
+                await self.settled(app, pilot)
+                self.assertIs(app.focused, app.query_one(panel, OptionList))
+                await pilot.press("escape")
+                self.assertIs(app.focused, editor)
+                self.assertEqual(editor.value, "api")
             self.assertEqual(self.keys(app, "sprint"), ["DEMO-1"])
             self.assertEqual(self.keys(app, "other"), [])
             self.assertEqual(self.opened, [])

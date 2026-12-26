@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -36,6 +36,53 @@ class ConfigurationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(main(), 0)
                         read_config.assert_called_once_with(selected)
                         overview.assert_called_once_with(client.return_value, state, 3600)
+
+    async def test_invalid_state_dir_never_creates_a_cwd_specific_profile(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"TEST_PAT": "synthetic"}, clear=True), \
+                patch("pwd.getpwnam", side_effect=KeyError), \
+                patch("jira_overview.__main__.Jira", side_effect=AssertionError("unexpected client")):
+            root = Path(directory)
+            config = root / "config.toml"
+            for value, diagnostic in (("relative", "абсолютный"), ("~missing/state", "домашний")):
+                config.write_text('url="https://jira.invalid"\ntoken_env="TEST_PAT"\n'
+                                  f'state_dir="{value}"\n')
+                errors = []
+                for name in ("one", "two"):
+                    cwd = root / name
+                    cwd.mkdir(exist_ok=True)
+                    output = StringIO()
+                    with chdir(cwd), redirect_stderr(output), \
+                            patch.object(sys, "argv", ["jw", "--config", str(config)]):
+                        self.assertEqual(main(), 1)
+                    errors.append(output.getvalue())
+                    self.assertFalse(list(cwd.iterdir()))
+                self.assertEqual(errors[0], errors[1])
+                self.assertIn(diagnostic, errors[0])
+                self.assertIn("state_dir", errors[0])
+                self.assertNotIn("Traceback", errors[0])
+
+    async def test_home_is_only_required_for_paths_that_use_it(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"TEST_PAT": "synthetic"}, clear=True), \
+                patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            with patch.object(sys, "argv", ["jw", "--help"]), redirect_stdout(StringIO()), \
+                    self.assertRaises(SystemExit) as help_exit:
+                main()
+            self.assertEqual(help_exit.exception.code, 0)
+            errors = StringIO()
+            with patch.object(sys, "argv", ["jw"]), redirect_stderr(errors):
+                self.assertEqual(main(), 1)
+            self.assertIn("XDG_CONFIG_HOME", errors.getvalue())
+            config = Path(directory) / "config.toml"
+            state = Path(directory) / "state"
+            config.write_text(f'url="https://jira.invalid"\ntoken_env="TEST_PAT"\nstate_dir="{state}"\n')
+            with patch.object(sys, "argv", ["jw", "--config", str(config)]), \
+                    patch("jira_overview.__main__.Jira") as client, \
+                    patch("jira_overview.__main__.Overview") as overview, \
+                    patch("jira_overview.__main__.run_overview"):
+                self.assertEqual(main(), 0)
+                overview.assert_called_once_with(client.return_value, state, 3600)
 
     async def test_default_refresh_interval_is_one_hour(self):
         await self.assert_interval(None, 3600)

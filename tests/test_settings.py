@@ -3,7 +3,10 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -237,6 +240,36 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(app.focused, IssueTable)
             self.assertEqual(self.opened, [])
 
+    async def test_profiles_cannot_confirm_a_stale_interval(self):
+        self.preference.write_text('{"version":1,"refresh_seconds":180}')
+        async with self.running() as (app, pilot):
+            schedule = app.session.view.next_refresh_at
+            await pilot.press("s")
+            self.server.user = "second-profile"
+            async with self.running() as (_, other_pilot):
+                await other_pilot.press("s", "enter", "ctrl+shift+a", "2", "enter")
+                saved = self.preference.read_bytes()
+                self.assertEqual(json.loads(saved)["refresh_seconds"], 120)
+
+            await pilot.press("enter")
+            editor = app.query_one("#refresh-minutes", Input)
+            self.assertEqual(editor.value, "3")
+            await pilot.press("enter")
+            self.assertEqual(self.preference.read_bytes(), saved)
+            self.assertIn("Настройка изменилась", self.screenshot_text(app))
+            self.assertEqual(app.session.view.next_refresh_at, schedule)
+            await pilot.press("escape", "s", "enter")
+            self.assertEqual(editor.value, "2")
+            await pilot.press("escape")
+            self.assertEqual(app.session.interval, 180)
+
+    async def test_confirm_can_repair_unchanged_corrupt_interval(self):
+        self.preference.write_bytes(b"broken")
+        async with self.running() as (app, pilot):
+            await pilot.press("s", "enter", "ctrl+shift+a", "2", "enter")
+            self.assertEqual(json.loads(self.preference.read_bytes())["refresh_seconds"], 120)
+            self.assertEqual(app.session.interval, 120)
+
     async def test_save_failure_preserves_preference_and_timer_then_retry_succeeds(self):
         self.preference.write_text('{"version":1,"refresh_seconds":120}')
         async with self.running() as (app, pilot):
@@ -257,6 +290,20 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("enter")
             self.assertFalse(app.query_one("#settings").display)
             self.assertEqual(app.session.interval, 300)
+
+    def test_fifo_preference_warns_and_keeps_settings_usable(self):
+        # A blocking open would also block the event loop's own timeout.
+        subprocess.run([sys.executable, "-B", __file__, "SettingsTests._fifo_preference"],
+                       check=True, timeout=15)
+
+    async def _fifo_preference(self):
+        os.mkfifo(self.preference)
+        async with self.running(interval=600) as (app, pilot):
+            self.assertEqual(app.session.interval, 600)
+            self.assertIn("Не удалось загрузить интервал", self.screenshot_text(app))
+            await pilot.press("s", "enter")
+            self.assertIsInstance(app.focused, Input)
+        self.assertTrue(self.preference.is_fifo())
 
     async def test_corrupt_preference_falls_back_without_overwrite_or_private_error(self):
         depth = 20_000

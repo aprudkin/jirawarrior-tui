@@ -17,6 +17,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
+_RESULT_SAVED = "result-saved"
+
+
 # Receipt creation from instruction_patches.atomic_create, kept standalone so
 # the runner can be vendored without installing Pi or its patch engine.
 def atomic_create(path, data, mode):
@@ -219,14 +222,23 @@ def run(repo, command, label, timeout=600, attempt=None, dependencies=()):
     after = candidate(repo)
     if outcome == "PASS" and (before != after or start["environment"] != environment(command, dependencies)):
         outcome = "INVALIDATED"
-    output = ''.join((directory / name).read_text(errors='replace') for name in ('stdout', 'stderr'))
-    counts = re.findall(r'(?:skipped=|# skipped )(\d+)', output)
-    reported_skips = sum(map(int, counts)) if counts else (
-        0 if re.search(r'Ran \d+ tests?|# tests \d+', output) else None)
+    skip_count = re.compile(r'(?:skipped=|# skipped )(\d+)')
+    test_summary = re.compile(r'Ran \d+ tests?|# tests \d+')
+    reported_skips = None
+    for name in ('stdout', 'stderr'):
+        with (directory / name).open(errors='replace') as log:
+            for line in log:
+                for match in skip_count.finditer(line):
+                    reported_skips = (reported_skips or 0) + int(match[1])
+                if reported_skips is None and test_summary.search(line):
+                    reported_skips = 0
     result = {**start, "endedAt": now(), "durationSeconds": time.monotonic() - began,
               "exitStatus": code, "outcome": outcome, "candidateAfter": after, "error": detail,
               "reportedSkips": reported_skips, "skipSource": "unittest/Node summaries, null if not reported"}
     atomic_create(directory / "result.json", encoded(result), 0o600)
+    if outcome == "PASS":
+        # A visible result.json is not proof that its file and directory fsyncs succeeded.
+        (directory / _RESULT_SAVED).mkdir(mode=0o700)
     return {"attempt": attempt, "directory": str(directory), "outcome": outcome,
             "exitStatus": code, "durationSeconds": result["durationSeconds"], "reportedSkips": reported_skips}
 
@@ -235,10 +247,13 @@ def load(repo, attempt):
     directory = attempt_path(repo, attempt)
     try:
         start = json.loads((directory / "start.json").read_text())
-        result = directory / "result.json"
-        return directory, json.loads(result.read_text()) if result.exists() else {**start, "outcome": "UNKNOWN"}
+        path = directory / "result.json"
+        result = json.loads(path.read_text()) if path.exists() else {**start, "outcome": "UNKNOWN"}
     except (OSError, ValueError) as error:
         raise ValueError("Unknown or unreadable attempt receipt; no global fallback") from error
+    if result["outcome"] == "PASS" and not (directory / _RESULT_SAVED).is_dir():
+        raise ValueError(f"PASS receipt was not saved successfully; inspect {directory} or rerun the check")
+    return directory, result
 
 
 def main():

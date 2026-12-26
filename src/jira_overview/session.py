@@ -298,6 +298,7 @@ class ReviewSession:
                 self._replace_view(refreshing=False, next_refresh_at=self._scheduled_refresh())
 
     async def _open(self, shown: Issue) -> None:
+        notice = None
         try:
             if not await self._browser(self._jira.browser_url(shown)):
                 raise OverviewError("Браузер не принял ссылку; отметки сохранены.")
@@ -319,12 +320,12 @@ class ReviewSession:
                                                            for i, old in enumerate(items)))
                         break
         except OverviewError as exc:
-            if not self._closing:
-                self._replace_view(open_notice=str(exc))
+            notice = str(exc)
         finally:
             self._open_task = None
             if not self._closing:
-                self._replace_view(opening=False)
+                # While opening, A can only publish a temporary wait hint.
+                self._replace_view(opening=False, open_notice=notice, sprint_notice=None)
 
     def _items(self, snapshot: Snapshot | None) -> tuple[ReviewItem, ...]:
         if snapshot is None or self._state is None:

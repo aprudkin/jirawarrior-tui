@@ -79,6 +79,11 @@ class VerificationEntrypointTests(unittest.TestCase):
                 if profile != "full":
                     return original_execute(profile)
                 mode = synthetic_mode()
+                if mode == "real-workload":
+                    from unittest.mock import patch
+
+                    with patch.object(sys, "platform", "darwin"), patch.object(shutil, "which", return_value=sys.executable):
+                        return original_execute(profile)
                 if mode == "fail":
                     return 7
                 if mode == "timeout":
@@ -123,6 +128,25 @@ class VerificationEntrypointTests(unittest.TestCase):
 
     def push_candidate(self):
         return self.git("push", "--dry-run", "synthetic", "HEAD:main")
+
+    def push_during_dependency_check(self, on_check):
+        rendezvous = self.root / ".git/gate-rendezvous"
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(15)
+                rendezvous.write_text(str(listener.getsockname()[1]))
+                pending = executor.submit(self.push_candidate)
+                stream, _ = listener.accept()
+                with stream:
+                    stream.settimeout(15)
+                    self.assertEqual(stream.recv(1), b"D")
+                    on_check()
+                    stream.sendall(b"R")
+                return pending.result(timeout=15)
+        finally:
+            rendezvous.unlink(missing_ok=True)
 
     def passing_full(self):
         completed = self.run_verify("full")
@@ -193,10 +217,69 @@ class VerificationEntrypointTests(unittest.TestCase):
         self.assertEqual(receipt["outcome"], "FAIL")
         self.assertIn("sprint API guard", (Path(receipt["directory"]) / "stderr").read_text())
 
+    def test_selected_sprint_api_requires_discoverable_tests(self):
+        module = self.root / "tests/test_sprint_api.py"
+        for state in ("missing", "empty"):
+            if state == "missing":
+                module.unlink()
+                commands = (("fast",),)
+            else:
+                module.write_text("")
+                commands = (("fast",), ("profile", "sprint_api"))
+            for command in commands:
+                with self.subTest(state=state, command=command):
+                    result = self.run_verify(*command)
+                    self.assertNotEqual(result.returncode, 0)
+                    receipt = json.loads(result.stdout)
+                    self.assertEqual(receipt["outcome"], "FAIL")
+                    self.assertIn("No tests discovered for tests/test_sprint_api.py",
+                                  (Path(receipt["directory"]) / "stderr").read_text())
+
+    def test_fast_reports_a_skipped_sprint_api_module(self):
+        (self.root / "tests/test_sprint_api.py").write_text(
+            "import unittest\nraise unittest.SkipTest('synthetic module skip')\n")
+        result = self.run_verify("fast")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["outcome"], "PASS")
+        stderr = (Path(receipt["directory"]) / "stderr").read_text()
+        self.assertIn("synthetic module skip", stderr)
+        self.assertIn("skipped=1", stderr)
+
     def test_install_preserves_foreign_hook_configuration(self):
         self.git("config", "core.hooksPath", "foreign-hooks")
         self.assertNotEqual(self.run_verify("install-hook").returncode, 0)
         self.assertEqual(self.git("config", "--get", "core.hooksPath").stdout.strip(), "foreign-hooks")
+
+    def test_full_rejects_stale_lock_without_rewriting_project_files(self):
+        project = self.root / "pyproject.toml"
+        lock = self.root / "uv.lock"
+        project.write_text('[project]\nname = "synthetic"\nversion = "0.0.0"\nrequires-python = ">=3.11"\n')
+        env = self.env.copy()
+        del env["UV_NO_PROJECT"]
+        env.update(UV_OFFLINE="1", UV_CACHE_DIR=str(self.root / ".git/uv-cache"))
+        locked = subprocess.run(["uv", "lock"], cwd=self.root, env=env, capture_output=True, text=True,
+                                timeout=30, check=False)
+        self.assertEqual(locked.returncode, 0, locked.stdout + locked.stderr)
+        original_lock = lock.read_bytes()
+        self.prepare_full_candidate()
+        self.full_control.write_text("real-workload")
+        command = [sys.executable, "-B", "scripts/verify.py", "full"]
+        current = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True,
+                                 timeout=30, check=False)
+        self.assertEqual(current.returncode, 0, current.stdout + current.stderr)
+        self.assertEqual(json.loads(current.stdout)["outcome"], "PASS")
+
+        changed_project = project.read_bytes().replace(b">=3.11", b">=3.10")
+        project.write_bytes(changed_project)
+        stale = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True,
+                               timeout=30, check=False)
+        self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+        receipt = json.loads(stale.stdout)
+        self.assertEqual(receipt["outcome"], "FAIL")
+        self.assertIn("uv", (Path(receipt["directory"]) / "stderr").read_text())
+        self.assertEqual(lock.read_bytes(), original_lock)
+        self.assertEqual(project.read_bytes(), changed_project)
 
     def test_readme_full_command_authorizes_actual_push_only_while_clean(self):
         self.prepare_full_candidate()
@@ -249,6 +332,7 @@ class VerificationEntrypointTests(unittest.TestCase):
     def test_fsync_failure_does_not_authorize_publication_even_with_visible_pass(self):
         self.prepare_full_candidate()
         previous = self.passing_full()
+        self.assertEqual(self.run_verify("verify-full", previous).returncode, 0)
         self.assertEqual(self.push_candidate().returncode, 0)
         self.full_control.write_text("fsync-error")
         interrupted = self.run_verify("full")
@@ -316,24 +400,21 @@ class VerificationEntrypointTests(unittest.TestCase):
     def test_push_rejects_receipt_superseded_during_dependency_check(self):
         self.prepare_full_candidate()
         self.passing_full()
-        rendezvous = self.root / ".git/gate-rendezvous"
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
-            listener.settimeout(15)
-            rendezvous.write_text(str(listener.getsockname()[1]))
-            pending = executor.submit(self.push_candidate)
-            stream, _ = listener.accept()
-            with stream:
-                stream.settimeout(15)
-                self.assertEqual(stream.recv(1), b"D")
-                self.passing_full()
-                stream.sendall(b"R")
-            denied = pending.result(timeout=15)
+        denied = self.push_during_dependency_check(self.passing_full)
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn("newer full attempt started", denied.stderr)
-        rendezvous.unlink()
         self.assertEqual(self.push_candidate().returncode, 0)
+
+    def test_push_requires_candidate_to_stay_clean_during_dependency_check(self):
+        self.prepare_full_candidate()
+        self.passing_full()
+        pushed = self.push_during_dependency_check(lambda: None)
+        self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
+
+        tracked = self.root / "tests/test_configuration.py"
+        denied = self.push_during_dependency_check(lambda: tracked.write_text("# local edit\n"))
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("clean candidate", denied.stderr)
 
 
 if __name__ == "__main__":

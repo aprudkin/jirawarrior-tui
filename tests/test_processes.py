@@ -1,6 +1,6 @@
 """Real child-owned temporary locks; no user processes or live Jira."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -47,6 +47,50 @@ finally:
         if process.returncode is None:
             process.terminate()  # Only the child created by this fixture.
         await asyncio.wait_for(process.wait(), 5)
+
+
+class SignalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_confirmed_pid_still_alone_after_ps_gets_sigint(self):
+        pid = os.getpid() + 1
+        original = f"p{pid}\nf3\n"
+        other = f"p{pid + 1}\nf4\n"
+        for after_ps in (other, original + other, original):
+            with self.subTest(after_ps=after_ps):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                def acquire():
+                    return self.enterContext(closing(State(root, "https://jira.example.invalid", "key:me")))
+
+                state = acquire()
+                lock = next(root.glob("*.lock"))
+                visible = original
+                confirmed = False
+
+                async def command(program, *args):
+                    nonlocal state, visible
+                    if program == "/usr/sbin/lsof":
+                        return 0, visible
+                    if args[-1] == "command=":
+                        if confirmed and after_ps != original:
+                            state.close()
+                            state = acquire()
+                            visible = after_ps
+                        return 0, "jw"
+                    return 0, f"{os.getuid()} Mon Jan 1 12:00:00 2024"
+
+                with patch("jira_overview.processes._command", side_effect=command), \
+                        patch("jira_overview.processes.os.kill", side_effect=lambda *_: state.close()) as kill:
+                    owner = await find_lock_owner(lock)
+                    assert owner is not None
+                    kill.assert_not_called()
+                    confirmed = True
+                    if after_ps == original:
+                        await stop_lock_owner(lock, owner)
+                        kill.assert_called_once_with(pid, signal.SIGINT)
+                    else:
+                        with self.assertRaises(OverviewError):
+                            await stop_lock_owner(lock, owner)
+                        kill.assert_not_called()
+                        self.assertEqual(lock.stat().st_ino, owner.inode)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS lsof/ps recovery contract")

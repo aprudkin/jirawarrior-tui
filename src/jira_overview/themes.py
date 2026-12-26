@@ -14,6 +14,7 @@ from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .core import OverviewError, read_json, write_json
+from .settings import PreferenceFile
 
 
 # Static adaptations, not editor/terminal plugins. Pinned upstream sources and
@@ -530,24 +531,22 @@ ADDITIONAL_THEMES = (
 )
 
 
-def read_theme(path: Path, available: dict[str, Theme]) -> str | None:
+def read_theme(preference: PreferenceFile, available: dict[str, Theme]) -> str | None:
     try:
-        data = read_json(path)
-        if (not isinstance(data, dict) or type(data.get("version")) is not int
-                or data["version"] != 1 or not isinstance(data.get("theme"), str)
-                or data["theme"] not in available or data["theme"] == "textual-ansi"):
+        data = preference.read()
+        if data is None:
+            return None
+        if (not isinstance(data.get("theme"), str) or data["theme"] not in available
+                or data["theme"] == "textual-ansi"):
             raise ValueError()
         return data["theme"]
-    except FileNotFoundError:
-        return None
     except (OSError, ValueError):
         raise OverviewError("Не удалось загрузить сохранённую тему; используется стандартная.") from None
 
 
-def write_theme(path: Path, name: str) -> None:
+def write_theme(preference: PreferenceFile, name: str) -> None:
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_json(path, {"version": 1, "theme": name}, ".theme-")
+        preference.write({"version": 1, "theme": name})
     except OSError:
         raise OverviewError("Не удалось сохранить тему. Прежняя настройка сохранена; повторите или отмените выбор.") from None
 
@@ -618,11 +617,10 @@ class ThemePanel(Vertical):
             data = self._read_list()
             if data is None:
                 return
-            removed = list(dict.fromkeys(n for n in data["removed"] if n in self._themes))
-            if len(removed) == len(self._themes):
+            if not (self._themes.keys() - data["removed"]):
                 raise ValueError()
-            self._removed = removed
-            self._favorites = self._themes.keys() & data["favorites"]
+            self._removed = data["removed"]
+            self._favorites = set(data["favorites"])
             self._loaded_list = data
         except (OSError, ValueError):
             self._editable = False
@@ -724,17 +722,17 @@ class ThemePanel(Vertical):
         option = self._choices.highlighted_option
         if option is None or option.id is None:
             return
-        if len(self._removed) + 1 == len(self._themes):
+        if len(self._themes.keys() - self._removed) == 1:
             self.notify("Нельзя удалить последнюю тему.", title="Темы", severity="warning")
             return
         if self._save_list(self._favorites, [*self._removed, option.id]):
             self._show_options(option.id, self._position(option.id))
 
     def action_restore_theme(self) -> None:
-        if not self._removed:
+        name = next((n for n in reversed(self._removed) if n in self._themes), None)
+        if name is None:
             self.notify("Нет удалённых тем.", title="Темы")
             return
-        name = self._removed[-1]
-        if self._save_list(self._favorites, self._removed[:-1]):
+        if self._save_list(self._favorites, [n for n in self._removed if n != name]):
             self._favorites_only = False
             self._show_options(name)

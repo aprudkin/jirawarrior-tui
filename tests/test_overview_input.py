@@ -227,6 +227,19 @@ class OverviewInputTests(OverviewCase):
             await self.settled(app, pilot)
             self.assertEqual(self.opened, [self.server.url + "/browse/DEMO-2"])
 
+    async def test_tab_cycles_only_visible_tables_with_a_retained_filter(self):
+        self.epic_fixture()
+        async with self.running() as (app, pilot):
+            await pilot.press("/", *"task", "enter")
+            for key in ("tab", "shift+tab"):
+                for area in ("other", "sprint"):
+                    await pilot.press(key)
+                    self.assertIs(app.focused, app.query_one("#" + area, IssueTable))
+            await pilot.press("e")
+            for key in ("tab", "shift+tab"):
+                await pilot.press(key)
+                self.assertIs(app.focused, app.query_one("#epic", IssueTable))
+
     async def test_pending_issue_keys_are_cancelled_even_if_focus_returns(self):
         self.server.issues = [issue(1, [{"id": 1}]), issue(2), issue(3)]
         self.server.sprint_post_status = 204

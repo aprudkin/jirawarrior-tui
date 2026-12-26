@@ -13,7 +13,12 @@ from .settings import DEFAULT_REFRESH_SECONDS, validate_refresh_seconds
 
 def _xdg_home(variable: str, fallback: str) -> Path:
     path = Path(os.environ.get(variable, ""))
-    return path if path.is_absolute() else Path.home() / fallback
+    if path.is_absolute():
+        return path
+    try:
+        return Path.home() / fallback
+    except RuntimeError:
+        raise OverviewError(f"Не удалось определить домашний каталог. Задайте абсолютный путь в {variable}.") from None
 
 
 def configuration(path: Path):
@@ -26,8 +31,15 @@ def configuration(path: Path):
         token = os.environ.get(variable)
         if not token or any(c.isspace() for c in token):
             raise OverviewError("Переменная окружения с токеном отсутствует или некорректна.")
-        state_dir = (Path(data["state_dir"]).expanduser() if "state_dir" in data
-                     else _xdg_home("XDG_STATE_HOME", ".local/state") / "jira-overview")
+        if "state_dir" in data:
+            try:
+                state_dir = Path(data["state_dir"]).expanduser()
+            except RuntimeError:
+                raise OverviewError("Не удалось раскрыть домашний каталог в state_dir.") from None
+            if not state_dir.is_absolute():
+                raise OverviewError("Укажите абсолютный путь в state_dir.")
+        else:
+            state_dir = _xdg_home("XDG_STATE_HOME", ".local/state") / "jira-overview"
         return Jira(url, token), state_dir, interval
     except (OSError, ValueError, KeyError, TypeError):
         raise OverviewError("Не удалось прочитать конфигурацию Jira TUI. Проверьте TOML: url, token_env, refresh_seconds.") from None
@@ -54,12 +66,12 @@ async def check(jira):
 
 def main():
     parser = argparse.ArgumentParser(description="Jira TUI; локальные отметки просмотра и добавление в спринт")
-    parser.add_argument("--config", type=Path, default=(
-        _xdg_home("XDG_CONFIG_HOME", ".config") / "jira-overview/config.toml"))
+    parser.add_argument("--config", type=Path)
     parser.add_argument("--check", action="store_true", help="Проверить GET-загрузку без UI и записи baseline")
     args = parser.parse_args()
     try:
-        jira, state_dir, interval = configuration(args.config)
+        config = args.config or _xdg_home("XDG_CONFIG_HOME", ".config") / "jira-overview/config.toml"
+        jira, state_dir, interval = configuration(config)
         if args.check:
             asyncio.run(check(jira))
         else:

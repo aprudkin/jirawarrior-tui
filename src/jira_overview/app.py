@@ -25,7 +25,7 @@ from .core import Issue, Jira, OverviewError, Sprint
 from .processes import LockOwner
 from .presentation import IssueActivated, IssueTable, OverviewPresentation
 from .session import ReviewSession
-from .settings import (DEFAULT_REFRESH_SECONDS, read_refresh_seconds,
+from .settings import (DEFAULT_REFRESH_SECONDS, PreferenceFile, read_refresh_seconds,
                        validate_refresh_seconds, write_refresh_seconds)
 from .themes import ADDITIONAL_THEMES, ThemePanel, read_theme, write_theme
 
@@ -214,7 +214,6 @@ class Overview(App):
                 Binding("S", "toggle_settings", show=False),
                 ("p", "find_other_instance", "Найти экземпляр"),
                 Binding("P", "find_other_instance", show=False),
-                ("tab", "focus_next", "Область"),
                 Binding("enter", "open_selected_issue", "Открыть", priority=True)]
 
     def __init__(self, jira: Jira, state_dir: Path, interval: float = DEFAULT_REFRESH_SECONDS,
@@ -224,10 +223,10 @@ class Overview(App):
             self.register_theme(theme)
         self.session = ReviewSession(jira, state_dir, interval, browser, self.session_changed)
         self._refresh_spinner = Spinner("dots", text="Updating", style="magenta")
-        self._theme_path = state_dir / "theme.json"
+        self._theme_file = PreferenceFile(state_dir / "theme.json")
         self._theme_before_preview = None
-        self._settings_open = False
-        self._settings_path = state_dir / "settings.json"
+        self._settings_interval: float | None = None
+        self._settings_file = PreferenceFile(state_dir / "settings.json")
         self._owner_dialog: OwnerConfirmation | None = None
         self._sprint_navigation = False
         self._sprint_dialog: SprintChoice | None = None
@@ -239,24 +238,32 @@ class Overview(App):
                 yield Static("Загрузка Jira…", id="connection", markup=False)
                 yield Static("", id="notice", markup=False)
                 yield OverviewPresentation(fit_header=self.paint_connection, id="presentation")
-            yield ThemePanel(self.available_themes, self._theme_path.with_name("theme-list.json"),
+            yield ThemePanel(self.available_themes, self._theme_file.path.with_name("theme-list.json"),
                              id="themes")
             yield SettingsPanel(id="settings")
         yield Footer()
 
-    def on_mount(self):
+    def _read_theme(self) -> str | None:
         try:
-            saved_theme = read_theme(self._theme_path, self.available_themes)
-            if saved_theme is not None:
-                self.theme = saved_theme
+            return read_theme(self._theme_file, self.available_themes)
         except OverviewError as error:
             self.notify(str(error), title="Темы", severity="warning")
+            return None
+
+    def _read_interval(self) -> float | None:
         try:
-            saved_interval = read_refresh_seconds(self._settings_path)
-            if saved_interval is not None:
-                self.session.set_interval(saved_interval)
+            return read_refresh_seconds(self._settings_file)
         except OverviewError as error:
             self.notify(str(error), title="Настройки", severity="warning")
+            return None
+
+    def on_mount(self):
+        saved_theme = self._read_theme()
+        if saved_theme is not None:
+            self.theme = saved_theme
+        saved_interval = self._read_interval()
+        if saved_interval is not None:
+            self.session.set_interval(saved_interval)
         self.set_interval(0.08, self.animate_refresh)
         self.run_worker(self.session.start(), group="session", exit_on_error=False)
 
@@ -319,7 +326,7 @@ class Overview(App):
 
     @property
     def _panel_open(self):
-        return self._theme_before_preview is not None or self._settings_open
+        return self._theme_before_preview is not None or self._settings_interval is not None
 
     def check_action(self, action, parameters):
         if ((self._owner_dialog is not None or self._sprint_dialog is not None)
@@ -345,13 +352,13 @@ class Overview(App):
         if self._theme_before_preview is not None:
             self.action_cancel_theme()
             return
-        if self._settings_open:
+        if self._settings_interval is not None:
             self.query_one("#settings").display = False
-            self._settings_open = False
+            self._settings_interval = None
         else:
             self._capture_panel_focus()
         self._theme_before_preview = self.theme
-        self.query_one(ThemePanel).open_list(self.current_theme.name)
+        self.query_one(ThemePanel).open_list(self._read_theme() or self.current_theme.name)
 
     @on(OptionList.OptionHighlighted, "#theme-list")
     def preview_theme(self, event: OptionList.OptionHighlighted):
@@ -370,7 +377,7 @@ class Overview(App):
         if option is None or option.id is None:
             return
         try:
-            write_theme(self._theme_path, option.id)
+            write_theme(self._theme_file, option.id)
         except OverviewError as error:
             self.notify(str(error), title="Темы", severity="error")
             return
@@ -394,7 +401,7 @@ class Overview(App):
         self.query_one(OverviewPresentation).resume_navigation()
 
     def action_toggle_settings(self):
-        if self._settings_open:
+        if self._settings_interval is not None:
             self.action_cancel_settings()
             return
         if self._theme_before_preview is not None:
@@ -403,13 +410,13 @@ class Overview(App):
             self.query_one("#themes").display = False
         else:
             self._capture_panel_focus()
-        self._settings_open = True
+        self._settings_interval = self._read_interval() or self.session.interval
         self.query_one("#settings").display = True
         self.query_one("#interval-editor").display = False
         self.query_one("#settings-error").display = False
         choices = self.query_one("#settings-list", OptionList)
         choices.clear_options()
-        choices.add_option(Option(f"Интервал обновления: {self.session.interval / 60:g} мин",
+        choices.add_option(Option(f"Интервал обновления: {self._settings_interval / 60:g} мин",
                                   id="refresh-interval"))
         choices.highlighted = 0
         choices.focus()
@@ -419,36 +426,36 @@ class Overview(App):
         self.action_cancel_settings()
 
     def action_cancel_settings(self):
-        if self._settings_open:
+        if self._settings_interval is not None:
             self.query_one("#settings").display = False
-            self._settings_open = False
+            self._settings_interval = None
             self._restore_panel_focus()
 
     @on(OptionList.OptionSelected, "#settings-list")
     def edit_interval(self, event: OptionList.OptionSelected):
-        if not self._settings_open:
+        if self._settings_interval is None:
             return
         self.query_one("#interval-editor").display = True
         editor = self.query_one("#refresh-minutes", Input)
-        editor.value = str(self.session.interval / 60).removesuffix(".0")
+        editor.value = str(self._settings_interval / 60).removesuffix(".0")
         editor.focus()
 
     @on(Input.Submitted, "#refresh-minutes")
     def save_interval(self, event: Input.Submitted):
-        if not self._settings_open:
+        if self._settings_interval is None:
             return
         error = self.query_one("#settings-error", Static)
         try:
             minutes = float(event.value)
             # Keep an unchanged legacy value exact despite float division/multiplication.
             interval = validate_refresh_seconds(
-                self.session.interval if minutes == self.session.interval / 60 else minutes * 60)
+                self._settings_interval if minutes == self._settings_interval / 60 else minutes * 60)
         except ValueError:
             error.update("Введите число от 0.08333333333333333 до 1440 минут.")
             error.display = True
             return
         try:
-            write_refresh_seconds(self._settings_path, interval)
+            write_refresh_seconds(self._settings_file, interval)
         except OverviewError as exc:
             error.update(str(exc))
             error.display = True
@@ -513,8 +520,13 @@ class Overview(App):
                 widget, _ = self.get_widget_at(*offset)
             except NoWidget:
                 return None
-        if isinstance(widget, FooterKey) and widget.action == "add_to_sprint":
-            return widget
+        if isinstance(widget, FooterKey):
+            if widget.action == "add_to_sprint":
+                return widget
+            # The stock FooterKey simulates a keystroke, which would type into the filter.
+            if (isinstance(self.focused, Input) and self.focused.id == "summary-filter"
+                    and widget.action in {"toggle_themes", "toggle_settings"}):
+                return widget
         if isinstance(widget, Button) and widget.id == "stop-owner":
             return widget
         if isinstance(widget, OptionList) and widget.id == "sprint-choices":
@@ -553,6 +565,11 @@ class Overview(App):
                 if (self._is_current_issue_target("add_to_sprint", target)
                         and target.table._cursor_issue() is shown):
                     self._activate_issue("add_to_sprint", shown)
+            elif isinstance(widget, FooterKey) and self.check_action(widget.action, ()):
+                if widget.action == "toggle_themes":
+                    self.action_toggle_themes()
+                elif widget.action == "toggle_settings":
+                    self.action_toggle_settings()
             elif isinstance(widget, Button):
                 widget.action_press()
             elif (isinstance(widget, OptionList) and not widget.disabled
@@ -575,6 +592,8 @@ class Overview(App):
             return
         if view.snapshot is not None:
             self.query_one(OverviewPresentation).present(view.items)
+        elif view.refresh_error:
+            self.query_one(OverviewPresentation).show_initial_failure()
         notice = self.query_one("#notice", Static)
         message = (view.recovery_notice or view.sprint_notice or view.open_notice or
                    ("P — найти другой экземпляр и предложить завершение" if view.profile_busy else ""))
@@ -595,19 +614,20 @@ class Overview(App):
         if account is not None:
             freshness = (f"УСТАРЕЛО: {view.updated_at} | {view.refresh_error}"
                          if view.refresh_error else f"Обновлено {view.updated_at}")
-            status = Text(f"{account} | {freshness}")
+            primary = f"{account} | {freshness}"
         elif view.refresh_error:
-            status = Text(f"НЕТ УСПЕШНОЙ ЗАГРУЗКИ | {view.refresh_error}")
+            primary = f"НЕТ УСПЕШНОЙ ЗАГРУЗКИ | {view.refresh_error}"
         else:
-            status = Text("Загрузка Jira…")
+            primary = "Загрузка Jira…"
         suffix = Text()
+        frame = None
         if view.refreshing:
             frame = self._refresh_spinner.render(time.monotonic())
             assert isinstance(frame, Text)
             suffix.append(" | ").append_text(frame)
         elif view.next_refresh_at is not None:
             suffix.append(f" | Следующее обновление {view.next_refresh_at}")
-        status.append_text(suffix)
+        status = Text(primary).append_text(suffix)
 
         connection = self.query_one("#connection", Static)
         size = self.query_one("#overview", Vertical).size
@@ -631,11 +651,13 @@ class Overview(App):
             notice_tooltip = notice.visual if notice_height > notice_lines else None
             if notice.tooltip != notice_tooltip:
                 notice.tooltip = notice_tooltip
-            if clipped and account is not None:
-                # A long account name must not hide a refresh failure.
-                primary = (f"УСТАРЕЛО: {view.refresh_error} | {account} | {view.updated_at}"
-                           if view.refresh_error else f"Обновлено {view.updated_at} | {account}")
-                status = Text(primary).append_text(suffix)
+            if clipped:
+                # Keep the live request and any failure ahead of a long account name.
+                if account is not None:
+                    primary = (f"УСТАРЕЛО: {view.refresh_error} | {account} | {view.updated_at}"
+                               if view.refresh_error else f"Обновлено {view.updated_at} | {account}")
+                status = (Text.assemble(frame, " | ", primary) if frame is not None
+                          else Text(primary).append_text(suffix))
         if connection.content != status:
             connection.update(status)
 

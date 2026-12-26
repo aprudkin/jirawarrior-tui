@@ -372,6 +372,39 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.theme, applied)
             self.assertEqual(self.preference.read_bytes(), preference)
 
+    async def test_theme_edits_preserve_unavailable_names_and_skip_them_on_undo(self):
+        path = self.state_dir / "theme-list.json"
+        removed = ["ayu-dark", "missing-dark", "tomorrow", "textual-ansi"]
+        path.write_text(json.dumps({"version": 1, "favorites": ["missing-light", "tomorrow"],
+                                    "removed": removed}))
+        async with self.running() as (app, pilot):
+            await pilot.press("t", "f", "v")
+            self.assertEqual(self.theme_rows(app), [("textual-dark", "* textual-dark")])
+            favorites = ["missing-light", "textual-dark", "tomorrow"]
+            self.assertEqual(json.loads(path.read_text()),
+                             {"version": 1, "favorites": favorites, "removed": removed})
+
+            await pilot.press("u")
+            self.assertEqual(self.highlighted(app), "tomorrow")
+            self.assertEqual(app.theme, "tomorrow")
+            self.assertIn(("tomorrow", "* tomorrow"), self.theme_rows(app))
+            remaining = ["ayu-dark", "missing-dark", "textual-ansi"]
+            self.assertEqual(json.loads(path.read_text())["removed"], remaining)
+            await pilot.press("d")
+            self.assertEqual(json.loads(path.read_text()), {
+                "version": 1, "favorites": favorites, "removed": [*remaining, "tomorrow"],
+            })
+
+    async def test_unavailable_theme_does_not_allow_hiding_the_last_visible_theme(self):
+        path = self.state_dir / "theme-list.json"
+        async with self.running() as (app, pilot):
+            removed = [name for name in app.available_themes if name not in ("textual-ansi", app.theme)]
+            path.write_text(json.dumps({"version": 1, "favorites": [], "removed": [*removed, "missing"]}))
+            before = path.read_bytes()
+            await pilot.press("t", "d")
+            self.assertEqual(self.theme_rows(app), [("textual-dark", "textual-dark")])
+            self.assertEqual(path.read_bytes(), before)
+
     async def test_theme_list_write_failure_leaves_rows_selection_and_undo_intact(self):
         async with self.running() as (app, pilot):
             await pilot.press("t", "home")
@@ -576,6 +609,33 @@ class ThemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one("#presentation", OverviewPresentation).epic_mode)
             self.assertIs(app.focused, epic)
             self.assertEqual(epic._key_at(epic.cursor_row), selected)
+
+    async def test_profiles_cannot_confirm_a_stale_theme(self):
+        self.preference.write_text('{"version":1,"theme":"dracula"}')
+        async with self.running() as (app, pilot):
+            await pilot.press("t")
+            self.server.user = "second-profile"
+            async with self.running() as (other, other_pilot):
+                await other_pilot.press("t", "end", "enter")
+                saved = self.preference.read_bytes()
+                self.assertEqual(json.loads(saved)["theme"], other.theme)
+                self.assertNotEqual(other.theme, "dracula")
+
+            await pilot.press("enter")
+            self.assertEqual(self.preference.read_bytes(), saved)
+            self.assertIn("Настройка изменилась", self.screenshot_text(app))
+            self.assertEqual(self.highlighted(app), "dracula")
+            await pilot.press("escape", "t")
+            self.assertEqual(self.highlighted(app), other.theme)
+            self.assertEqual(app.theme, other.theme)
+            await pilot.press("escape")
+            self.assertEqual(app.theme, "dracula")
+
+    async def test_confirm_can_repair_unchanged_corrupt_theme(self):
+        self.preference.write_bytes(b"broken")
+        async with self.running() as (app, pilot):
+            await pilot.press("t", "end", "enter")
+            self.assertEqual(json.loads(self.preference.read_bytes())["theme"], app.theme)
 
     async def test_save_failure_keeps_panel_and_previous_preference(self):
         self.preference.write_text('{"version":1,"theme":"dracula"}')

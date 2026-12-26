@@ -85,5 +85,47 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(list(state.parent.iterdir()), [state])
 
 
+class WheelDistributionTests(unittest.TestCase):
+    def test_built_wheel_works_without_the_checkout(self):
+        tests = Path(__file__).resolve()
+        checkout = tests.parents[1]
+        with tempfile.TemporaryDirectory(prefix="jira-wheel-") as directory:
+            root = Path(directory)
+            target = root / "venv"
+            python = target / "bin/python"
+            wheels = root / "wheels"
+            env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root),
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+            build_env = {key: value for key, value in os.environ.items()
+                         if not key.startswith("PYTHON")}
+            build_env.update(TMPDIR=str(root), UV_PROJECT_ENVIRONMENT=str(target))
+
+            def run(command, environment, timeout=60):
+                result = subprocess.run(
+                    command, cwd=root, env=environment, capture_output=True,
+                    text=True, timeout=timeout,
+                )
+                self.assertEqual(
+                    result.returncode, 0,
+                    f"{command!r}\n{result.stdout}\n{result.stderr}",
+                )
+
+            uv = ["uv", "--offline"]
+            run([*uv, "build", "--wheel", "--no-python-downloads",
+                 "--python", sys.executable, "--out-dir", str(wheels), str(checkout)],
+                build_env, timeout=120)
+            built = list(wheels.glob("*.whl"))
+            self.assertEqual(len(built), 1, built)
+            # Seed locked dependencies only: syncing the project would mask an incomplete wheel.
+            run([*uv, "sync", "--project", str(checkout), "--frozen", "--no-dev",
+                 "--no-install-project", "--no-python-downloads", "--python", sys.executable],
+                build_env, timeout=120)
+            run([*uv, "pip", "install", "--no-deps", "--no-python-downloads", "--python", str(python),
+                 str(built[0])], build_env)
+
+            run([str(python), "-I", "-B", str(tests), "-v", "DistributionTests"], env)
+            run([str(python), "-I", "-B", str(checkout / "scripts/check_tool_snapshot.py")], env)
+
+
 if __name__ == "__main__":
     unittest.main()

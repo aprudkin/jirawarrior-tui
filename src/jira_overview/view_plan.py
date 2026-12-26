@@ -128,8 +128,10 @@ class OverviewPlan:
 
 def build_plan(items: tuple[ReviewItem, ...], *, epic_mode: bool = False,
                query: str = "") -> OverviewPlan:
-    query = query.casefold()
-    matching_items = tuple(item for item in items if query in item.issue.summary.casefold())
+    matching_items = items
+    if query:
+        query = query.casefold()
+        matching_items = tuple(item for item in items if query in item.issue.summary.casefold())
     by_key = {item.issue.key: item for item in items}
     epic_counts: dict[str, int] = {}
     tables = []
@@ -145,7 +147,7 @@ def build_plan(items: tuple[ReviewItem, ...], *, epic_mode: bool = False,
             rows: list[tuple[ReviewItem, int]] = []
             for epic in epics:
                 tickets = children[epic.issue.key]
-                if not tickets and query not in epic.issue.summary.casefold():
+                if not tickets and query and query not in epic.issue.summary.casefold():
                     continue
                 epic_counts[epic.issue.key] = len(tickets)
                 rows.append((epic, 0))

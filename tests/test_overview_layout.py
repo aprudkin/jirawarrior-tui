@@ -1,4 +1,5 @@
 """Overview layout integration checks; synthetic Jira only."""
+import asyncio
 import unittest
 from datetime import datetime
 from xml.etree import ElementTree
@@ -316,6 +317,35 @@ class OverviewLayoutTests(OverviewCase):
             self.assertEqual(heading.size.height, 3)
             self.assertEqual(other_heading.region.y - sprint.region.bottom, 1)
             self.assertEqual(self.opened, [])
+
+    async def test_initial_failure_and_filtered_refresh_are_visible_at_minimum_size(self):
+        self.server.status = 503
+        self.server.display_name = "Synthetic account " * 7
+        async with self.running(size=(45, 16)) as (app, pilot):
+            def visible_lines(selector):
+                widget = app.query_one(selector, Static)
+                return "\n".join(widget.render_line(y).text for y in range(widget.size.height))
+
+            await pilot.pause()
+            self.assertIn("HTTP 503", visible_lines("#connection"))
+            for area in ("sprint", "other"):
+                heading = visible_lines(f"#{area}-heading")
+                self.assertIn("нет данных", heading)
+                self.assertNotIn("загрузка", heading.lower())
+
+            self.server.status = 200
+            await self.refresh(app, pilot)
+            await pilot.press("/", *"synthetic", "enter")
+            self.server.request_gate = True
+            try:
+                await pilot.press("r")
+                self.assertTrue(await asyncio.to_thread(self.server.request_started.wait, 2))
+                await pilot.pause()
+                self.assertIn("Updating", visible_lines("#connection"))
+            finally:
+                self.server.request_gate = False
+                self.server.request_release.set()
+            await self.settled(app, pilot)
 
     async def test_small_viewport_keeps_both_rows_with_filter_status_and_notice(self):
         self.server.display_name = "Synthetic account " * 7

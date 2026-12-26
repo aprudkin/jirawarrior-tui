@@ -33,9 +33,11 @@ class Server:
         self.reject_unknown_verifying = False
         self.sprint_names = {}
         self.sprint_states = {}
+        self.close_sprint_after_get: int | None = None
         # Writes are opt-in for sprint-action tests; ordinary overview remains GET-only.
         self.sprint_post_status: int | None = None
         self.sprint_post_fail_refresh = False
+        self.sprint_post_gate_readback = False
         self.fields = [{"id": field, "schema": {"custom": "com.pyxis.greenhopper.jira:" + kind}}
                        for field, kind in (("customfield_123", "gh-sprint"),
                                            ("customfield_456", "gh-epic-label"),
@@ -99,6 +101,8 @@ class Server:
                     sid = int(path.rsplit("/", 1)[1])
                     data = {"id": sid, "name": fixture.sprint_names.get(sid, f"Sprint {sid}"),
                             "state": fixture.sprint_states.get(sid, "closed" if sid == 3 else "active")}
+                    if sid == fixture.close_sprint_after_get:
+                        fixture.sprint_states[sid] = "closed"
                 elif path.startswith("/rest/api/2/issue/") and path.endswith("/comment"):
                     iid = path.split("/")[-2]
                     data = self.page(next(i for i in fixture.issues if i["id"] == iid)["comments"], "comments", params)
@@ -143,7 +147,11 @@ class Server:
                             item["fields"]["customfield_123"] = [{"id": int(sid)}]
                     if fixture.sprint_post_fail_refresh:
                         fixture.fail_path = "/rest/api/2/search"
+                if fixture.sprint_post_gate_readback:
+                    fixture.request_gate = True
                 self.send_response(code)
+                if 300 <= code < 400:
+                    self.send_header("Location", "/jira/post-redirect")
                 self.end_headers()
 
             def do_PUT(self):

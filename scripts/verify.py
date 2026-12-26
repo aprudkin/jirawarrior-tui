@@ -15,7 +15,6 @@ from check_attempt import candidate, environment, git, latest_full, load, record
 ROOT = Path(__file__).resolve().parents[1]
 FAST_TESTS = ("configuration", "sprint", "sprint_api")
 CHECK_INPUTS = ("src", "tests", "scripts", ".githooks", ".gitignore", "pyproject.toml", "uv.lock", ":(glob)**/*.py")
-FULL_SAVED = "publication-ready"
 
 
 def profiles():
@@ -72,11 +71,9 @@ def full_receipt(attempt=None, *, expected_head=None):
     try:
         directory, receipt = load(ROOT, latest)
     except ValueError as error:
-        raise ValueError("Latest full attempt has no readable receipt; inspect it or rerun full") from error
+        raise ValueError(f"Latest full attempt ({latest}): {error}") from error
     if receipt["outcome"] != "PASS":
         raise ValueError(f"Latest full did not pass ({receipt['outcome']}); inspect {directory} or rerun full")
-    if not (directory / FULL_SAVED).is_dir():
-        raise ValueError(f"Latest full receipt was not saved successfully; inspect {directory} or rerun full")
     command = check_command("full")
     current = candidate(ROOT)
     if expected_head is not None and current["head"] != expected_head:
@@ -86,6 +83,9 @@ def full_receipt(attempt=None, *, expected_head=None):
             and receipt["candidate"] == receipt.get("candidateAfter") == current
             and receipt["environment"] == environment(command, dependencies())):
         raise ValueError("No current full receipt for this exact candidate/environment; rerun full")
+    require_clean_candidate()
+    if git(ROOT, "rev-parse", "--verify", "HEAD").decode().strip() != current["head"]:
+        raise ValueError("Candidate HEAD changed during verification; rerun full for the outgoing candidate")
     if latest != latest_full(ROOT):
         raise ValueError("A newer full attempt started during verification; verify its receipt")
     return directory
@@ -98,6 +98,16 @@ def pre_push():
             continue
         full_receipt(expected_head=local_sha)
     return 0
+
+
+def _run_suite(pattern):
+    import unittest
+
+    suite = unittest.TestLoader().discover("tests", pattern=pattern)
+    # Unlike 3.12+, the Python 3.11 unittest CLI returns success for zero tests.
+    if not suite.countTestCases():
+        raise ValueError(f"No tests discovered for tests/{pattern}")
+    return int(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
 
 
 def execute(profile):
@@ -113,9 +123,12 @@ def execute(profile):
         selected = FAST_TESTS if profile == "fast" else [profile]
     statuses = []
     for name in selected:
-        command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
-        if name:
-            command += ["-p", f"test_{name}.py"]
+        pattern = f"test_{name}.py" if name else "test*.py"
+        command = [sys.executable, "-B", str(ROOT / "scripts/verify.py"), "_suite", pattern]
+        print("CHECK " + json.dumps(command), flush=True)
+        statuses.append(subprocess.run(command, cwd=ROOT, env=env, check=False).returncode)
+    if profile == "full" and not any(statuses):
+        command = ["uv", "lock", "--check"]
         print("CHECK " + json.dumps(command), flush=True)
         statuses.append(subprocess.run(command, cwd=ROOT, env=env, check=False).returncode)
     return int(any(statuses))
@@ -123,7 +136,7 @@ def execute(profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fast", "full", "profile", "install-hook", "pre-commit", "pre-push", "verify-full", "_run"))
+    parser.add_argument("mode", choices=("fast", "full", "profile", "install-hook", "pre-commit", "pre-push", "verify-full", "_run", "_suite"))
     parser.add_argument("name", nargs="?")
     args = parser.parse_args()
     if args.mode == "install-hook":
@@ -139,6 +152,8 @@ def main():
             parser.error('verify-full requires an attempt ID')
         print(full_receipt(args.name))
         return 0
+    if args.mode == "_suite":
+        return _run_suite(args.name)
     if args.mode == "_run":
         if args.name not in ("full", "fast", *profiles()):
             parser.error("Unknown internal profile")
@@ -164,10 +179,6 @@ def main():
     attempt = record_full_start(ROOT) if profile == "full" else None
     result = run(ROOT, check_command(profile), profile, timeout=1800 if profile == "full" else 600,
                  attempt=attempt, dependencies=dependencies())
-    if attempt is not None and result["outcome"] == "PASS":
-        # An observable result.json is not proof that its fsync succeeded.
-        # Publish this per-attempt witness only after run has returned successfully.
-        (Path(result["directory"]) / FULL_SAVED).mkdir(mode=0o700)
     print(json.dumps(result))
     return 0 if result["outcome"] == "PASS" else 1
 

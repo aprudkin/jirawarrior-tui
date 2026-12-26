@@ -176,11 +176,20 @@ class SummaryFilterInput(Input):
 
     BINDINGS = [Binding("ctrl+c", "app.quit", show=False, priority=True)]
 
+    def check_consume_key(self, key: str, character: str | None) -> bool:
+        # Keep the panel actions in the Footer. Input still handles printable
+        # key events before these non-priority app bindings can run.
+        return key not in {"t", "s"} and super().check_consume_key(key, character)
+
 
 class OverviewPresentation(Vertical):
     """Render successful review items and own mode, selection, and focus policy."""
 
+    _AREA_TITLES = (("sprint", "Текущий спринт"), ("other", "Остальные мои задачи"),
+                    ("epic", "Эпики"))
     BINDINGS = [Binding("/", "focus_filter", "Фильтр", priority=True),
+                Binding("tab", "switch_area", "Область", priority=True),
+                Binding("shift+tab", "switch_area", show=False, priority=True),
                 Binding("escape", "clear_filter", "Очистить фильтр", show=False)]
     DEFAULT_CSS = """
     OverviewPresentation { height: 1fr; }
@@ -208,19 +217,26 @@ class OverviewPresentation(Vertical):
         yield SummaryFilterInput(placeholder="Название · Enter — к задачам · Esc — очистить",
                                  id="summary-filter", select_on_focus=False)
         with Vertical(id="areas"):
-            for area, title in (("sprint", "Текущий спринт"), ("other", "Остальные мои задачи"),
-                                ("epic", "Эпики")):
+            for area, title in self._AREA_TITLES:
                 with Vertical(id=area + "-area", classes="area"):
                     yield Static(title + " — загрузка…", id=area + "-heading",
                                  classes="heading", markup=False)
                     yield IssueTable(id=area)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool:
-        if action == "focus_filter":
+        if action in {"focus_filter", "switch_area"}:
             return not self._suspended and isinstance(self.app.focused, IssueTable)
         if action == "clear_filter":
             return not self._suspended and self.query_one("#summary-filter", Input).display
         return not self._suspended
+
+    def action_switch_area(self) -> None:
+        # Both directions lead to the other table, or stay in the sole epic
+        # table. Commit focus before a batched A/Enter captures its target.
+        for table in self._visible_tables():
+            if table is not self.app.focused:
+                self.screen.set_focus(table)
+                return
 
     def action_focus_filter(self) -> None:
         editor = self.query_one("#summary-filter", Input)
@@ -236,7 +252,8 @@ class OverviewPresentation(Vertical):
 
     @on(Input.Changed, "#summary-filter")
     def filter_changed(self, event: Input.Changed) -> None:
-        if event.value != self._filter_query:
+        # Typing or clearing can supersede a queued change before it bubbles here.
+        if event.value == event.input.value and event.value != self._filter_query:
             self._filter_query = event.value
             self._paint(follow_focus=True)
 
@@ -271,6 +288,11 @@ class OverviewPresentation(Vertical):
     @property
     def navigation_suspended(self) -> bool:
         return self._suspended
+
+    def show_initial_failure(self) -> None:
+        """No snapshot yet, not a successful overview with zero issues."""
+        for area, title in self._AREA_TITLES:
+            self.query_one(f"#{area}-heading", Static).update(title + " — нет данных")
 
     def present(self, items: tuple[ReviewItem, ...]) -> None:
         """Show this successful snapshot; an empty tuple is a successful empty view."""

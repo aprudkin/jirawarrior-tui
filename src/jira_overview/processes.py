@@ -108,25 +108,37 @@ async def _identity(pid: int, inode: tuple[int, int]) -> LockOwner | None:
                      hashlib.sha256(command.encode()).hexdigest(), *inode)
 
 
+async def _single_pid(path: Path) -> int | None:
+    code, output = await _command("/usr/sbin/lsof", "-nP", "-Fp", "--", str(path))
+    if code not in (0, 1):
+        raise OverviewError(_UNKNOWN)
+    # macOS also emits f records for the open file descriptors with -Fp.
+    pids = [line[1:] for line in output.splitlines() if line.startswith("p")]
+    if code != 0 or len(pids) != 1 or not pids[0].isdigit():
+        return None
+    pid = int(pids[0])
+    return pid if pid > 1 and pid != os.getpid() else None
+
+
+def _still_busy(path: Path, inode: tuple[int, int]) -> bool:
+    current = _probe(path)
+    if current is None or not current[1]:
+        return False
+    if current[0] != inode:
+        raise OverviewError(_CHANGED)
+    return True
+
+
 async def find_lock_owner(path: Path) -> LockOwner | None:
     """Return a verified candidate, None for a free lock, or a safe refusal."""
     initial = _probe(path)
     if initial is None or not initial[1]:
         return None
     inode = initial[0]
-    code, output = await _command("/usr/sbin/lsof", "-nP", "-Fp", "--", str(path))
-    if code not in (0, 1):
-        raise OverviewError(_UNKNOWN)
-    pids = {int(line[1:]) for line in output.splitlines()
-            if line.startswith("p") and line[1:].isdigit()}
-    pids.discard(os.getpid())
-    pids.difference_update({0, 1})
-    owner = await _identity(next(iter(pids)), inode) if len(pids) == 1 else None
-    current = _probe(path)
-    if current is None or not current[1]:
+    pid = await _single_pid(path)
+    owner = await _identity(pid, inode) if pid is not None else None
+    if not _still_busy(path, inode):
         return None
-    if current[0] != inode:
-        raise OverviewError(_CHANGED)
     if owner is None:
         raise OverviewError(_UNKNOWN)
     return owner
@@ -139,6 +151,13 @@ async def stop_lock_owner(path: Path, expected: LockOwner) -> None:
         return
     if current != expected or current.pid in {0, 1, os.getpid()}:
         raise OverviewError(_CHANGED)
+    # The same inode can change hands during ps. This narrows, but cannot close, the race.
+    inode = current.device, current.inode
+    pid = await _single_pid(path)
+    if not _still_busy(path, inode):
+        return
+    if pid != current.pid:
+        raise OverviewError(_CHANGED)
     try:
         os.kill(current.pid, signal.SIGINT)
     except ProcessLookupError:
@@ -146,10 +165,7 @@ async def stop_lock_owner(path: Path, expected: LockOwner) -> None:
     except OSError:
         raise OverviewError("Не удалось завершить другой экземпляр; сигнал не будет повторён автоматически.") from None
     for _ in range(60):
-        probe = _probe(path)
-        if probe is None or not probe[1]:
+        if not _still_busy(path, inode):
             return
-        if probe[0] != (expected.device, expected.inode):
-            raise OverviewError(_CHANGED)
         await asyncio.sleep(0.05)
     raise OverviewError("Другой экземпляр не освободил профиль. Принудительное завершение не выполнялось; повторите R позже.")

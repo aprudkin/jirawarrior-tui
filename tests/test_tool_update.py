@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UPDATER = ROOT / "scripts/update_uv_tool.py"
 OLD = "1" * 40
 NEW = "2" * 40
+OTHER = "3" * 40
 
 
 class ToolUpdateTests(unittest.TestCase):
@@ -28,7 +29,8 @@ class ToolUpdateTests(unittest.TestCase):
             / "tool/jirawarrior-tui/lib/python3.12/site-packages/jirawarrior_tui-0.2.0.dist-info"
         )
         tool.mkdir(parents=True)
-        (tool / "direct_url.json").write_text(
+        self.metadata = tool / "direct_url.json"
+        self.metadata.write_text(
             json.dumps(
                 {
                     "url": "https://github.com/aprudkin/jirawarrior-tui.git",
@@ -105,6 +107,23 @@ if args[:2] == ["tool", "install"]:
     if (staged and os.environ.get("FAIL_SNAPSHOT")) or (promoting and os.environ.get("FAIL_INSTALLED_SNAPSHOT")):
         with (package / "core.py").open("a") as f:
             f.write("\\nasync def broken_snapshot(self):\\n    raise RuntimeError('synthetic broken snapshot')\\nJira.snapshot = broken_snapshot\\n")
+    phase = "staged" if staged else "installed" if promoting else "recovery"
+    fault_phase, _, fault = os.environ.get("SMOKE_FAULT", "").partition(":")
+    step, _, action = fault.partition(":") if fault_phase == phase else ("", "", "")
+    if action == "hang":
+        effect = "import time; time.sleep(60)"
+    elif action == "change-sha":
+        effect = (
+            f"import json; from pathlib import Path; path = Path({str(metadata / 'direct_url.json')!r}); "
+            "data = json.loads(path.read_text()); "
+            f"data['vcs_info']['commit_id'] = {os.environ['OTHER_SHA']!r}; "
+            "path.write_text(json.dumps(data))"
+        )
+    elif action == "remove-link":
+        effect = f"from pathlib import Path; Path({str(bindir / 'jw')!r}).unlink()"
+    if step == "snapshot":
+        with (package / "core.py").open("a") as f:
+            f.write("\\n" + effect + "\\n")
     bindir.mkdir(parents=True, exist_ok=True)
     for name in ("jirawarrior", "jw"):
         p = env_dir / "bin" / name
@@ -112,7 +131,11 @@ if args[:2] == ["tool", "install"]:
                 or (os.environ.get("BAD_RECOVERY_HELP") and "--no-cache" in args)):
             p.write_text("#!/usr/bin/env python3\\nprint('broken')\\n")
         else:
-            p.write_text(os.environ["TEST_LAUNCHER"].format(name=name))
+            launcher = os.environ["TEST_LAUNCHER"].format(name=name)
+            if name == "jw" and step in ("help", "check"):
+                header, body = launcher.split("\\n", 1)
+                launcher = f"{header}\\nimport sys\\nif '--{step}' in sys.argv: {effect}\\n{body}"
+            p.write_text(launcher)
         p.chmod(0o644 if promoting and os.environ.get("BAD_TARGET_LAUNCH") else 0o755)
         entrypoint = bindir / name
         entrypoint.unlink(missing_ok=True)
@@ -146,6 +169,7 @@ raise SystemExit(99)
                 "UV_CACHE_DIR": str(self.root / "cache"),
                 "STATE": str(self.state),
                 "OLD_SHA": OLD,
+                "OTHER_SHA": OTHER,
                 "TEST_PYTHON": sys.executable,
                 "TEST_SITE": sysconfig.get_path("purelib"),
                 "TEST_SOURCE": str(ROOT / "src/jira_overview"),
@@ -157,11 +181,20 @@ raise SystemExit(99)
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_update(self, *args, cwd=None, **extra):
+    def run_update(self, *args, cwd=None, smoke_timeout=None, **extra):
         env = self.env.copy()
         env.update(extra)
+        command = ["python3", str(UPDATER)]
+        if smoke_timeout is not None:
+            command = [
+                "python3", "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import update_uv_tool as updater; updater.SMOKE_TIMEOUT = float(sys.argv[2]); "
+                "raise SystemExit(updater.main(sys.argv[3:]))",
+                str(UPDATER.parent), str(smoke_timeout),
+            ]
         return subprocess.run(
-            ["python3", str(UPDATER), *args],
+            [*command, *args],
             check=False,
             cwd=cwd or self.root,
             env=env,
@@ -195,6 +228,19 @@ raise SystemExit(99)
         self.assertEqual(json.loads(self.state.read_text()), {"sha": OLD, "usable": True})
         invocations = [json.loads(line) for line in self.uv_log.read_text().splitlines()]
         self.assertFalse(any("--force" in call for call in invocations))
+
+    def test_staged_cli_smoke_timeout_does_not_promote(self):
+        for step in ("help", "check"):
+            with self.subTest(step=step):
+                result = self.run_update(
+                    NEW, OLD, smoke_timeout=2, SMOKE_FAULT=f"staged:{step}:hang",
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("smoke timed out after 2s", result.stderr)
+                self.assertIn(f"jw --{step}", result.stderr)
+                self.assertEqual(json.loads(self.metadata.read_text())["vcs_info"]["commit_id"], OLD)
+                invocations = [json.loads(line) for line in self.uv_log.read_text().splitlines()]
+                self.assertFalse(any("--force" in call for call in invocations))
 
     def test_snapshot_check_ignores_pythonpath_checkout_override(self):
         poison = self.root / "poison/jira_overview"
@@ -418,6 +464,36 @@ raise SystemExit(99)
         self.assertIn("restored and verified PREVIOUS_SHA", result.stderr)
         self.assertNotIn("Installed and verified", result.stdout)
         self.assertEqual(json.loads(self.state.read_text()), {"sha": OLD, "usable": True})
+
+    def test_installed_snapshot_timeout_restores_previous_sha(self):
+        result = self.run_update(
+            NEW, OLD, smoke_timeout=3, SMOKE_FAULT="installed:snapshot:hang",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("smoke timed out after 3s", result.stderr)
+        self.assertIn("restored and verified PREVIOUS_SHA", result.stderr)
+        self.assertEqual(json.loads(self.metadata.read_text())["vcs_info"]["commit_id"], OLD)
+
+    def test_installed_snapshot_cannot_confirm_update_after_link_disappears(self):
+        result = self.run_update(NEW, OLD, SMOKE_FAULT="installed:snapshot:remove-link")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("installation changed during smoke verification", result.stderr)
+        self.assertIn("refusing recovery", result.stderr)
+        self.assertNotIn("Installed and verified", result.stdout)
+        self.assertFalse((self.installed_bin / "jw").is_symlink())
+        self.assertEqual(json.loads(self.metadata.read_text())["vcs_info"]["commit_id"], NEW)
+
+    def test_recovered_snapshot_cannot_confirm_rollback_after_sha_changes(self):
+        result = self.run_update(
+            NEW, OLD, PARTIAL_PROMOTION="1", SMOKE_FAULT="recovery:snapshot:change-sha",
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("recovery could not verify PREVIOUS_SHA", result.stderr)
+        self.assertIn("installation changed during smoke verification", result.stderr)
+        self.assertNotIn("recovered and verified", result.stderr)
+        self.assertEqual(json.loads(self.metadata.read_text())["vcs_info"]["commit_id"], OTHER)
 
     def test_success_checks_both_staged_commands_then_promotes_exact_sha(self):
         result = self.run_update(NEW, OLD)

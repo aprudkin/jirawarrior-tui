@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,17 +15,23 @@ REPOSITORY = "https://github.com/aprudkin/jirawarrior-tui.git"
 PACKAGE = "jirawarrior-tui"
 COMMANDS = ("jirawarrior", "jw")
 SHA = re.compile(r"^[0-9a-f]{40}$")
+SMOKE_TIMEOUT = 15
 
 
 class UpdateError(RuntimeError):
     pass
 
 
-def run(args, *, env=None, cwd=None, check=True):
+def run(args, *, env=None, cwd=None, check=True, timeout=None):
     try:
         result = subprocess.run(
-            args, check=False, cwd=cwd, env=env, text=True, capture_output=True
+            args, check=False, cwd=cwd, env=env, text=True, capture_output=True,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as error:
+        raise UpdateError(
+            f"smoke timed out after {error.timeout:g}s: {args[0]} {args[1]}"
+        ) from error
     except OSError as error:
         raise UpdateError(f"could not launch {args[0]}: {error.strerror}") from error
     if check and result.returncode:
@@ -50,30 +57,33 @@ def origin(env_dir):
     return None
 
 
-def installed_origin(tool_dir, bin_dir):
+def _observe_installation(tool_dir, bin_dir):
     env_dir = tool_dir / PACKAGE
     commit = origin(env_dir)
+    missing = []
     for name in COMMANDS:
         command = bin_dir / name
         try:
-            command.lstat()  # A dangling symlink is still an occupied path.
+            entry = command.lstat()  # A dangling symlink is still an occupied path.
         except FileNotFoundError:
+            missing.append(name)
             continue
-        if commit is None:
-            return "unknown"
+        if commit is None or not stat.S_ISLNK(entry.st_mode):
+            return "unknown", ()
         try:
             launcher = env_dir.resolve(strict=True) / "bin" / name
             if command.resolve(strict=True) != launcher or not launcher.is_file():
-                return "unknown"
+                return "unknown", ()
         except (FileNotFoundError, RuntimeError):
-            return "unknown"
+            return "unknown", ()
     if commit is not None:
-        return commit
+        # Keep missing links distinct so recovery cannot overwrite a changed install.
+        return commit, tuple(missing)
     try:
         env_dir.lstat()
     except FileNotFoundError:
-        return "absent"
-    return "unknown"
+        return "absent", tuple(missing)
+    return "unknown", ()
 
 
 def check_commands(bin_dir):
@@ -87,9 +97,10 @@ def check_commands(bin_dir):
         env.pop("JW_UPDATE_SYNTHETIC_MISSING_TOKEN", None)
         for command in COMMANDS:
             executable = bin_dir / command
-            if not executable.is_file():
-                raise UpdateError(f"missing installed command: {command}")
-            result = run([str(executable), "--help"], cwd=temporary, check=False)
+            result = run(
+                [str(executable), "--help"], cwd=temporary, check=False,
+                timeout=SMOKE_TIMEOUT,
+            )
             if result.returncode or f"usage: {command} " not in result.stdout:
                 raise UpdateError(f"installed command failed --help: {command}")
             regression = run(
@@ -97,6 +108,7 @@ def check_commands(bin_dir):
                 cwd=temporary,
                 env=env,
                 check=False,
+                timeout=SMOKE_TIMEOUT,
             )
             if (
                 regression.returncode != 1
@@ -112,27 +124,41 @@ def check_snapshot(tool_dir, phase):
         result = run(
             [str(tool_dir / PACKAGE / "bin/python"), "-I", "-B",
              str(Path(__file__).with_name("check_tool_snapshot.py"))],
-            cwd=temporary, check=False,
+            cwd=temporary, check=False, timeout=SMOKE_TIMEOUT,
         )
         if result.returncode:
             raise UpdateError(f"{phase} synthetic snapshot --check failed")
 
 
+def _verify_smokes(tool_dir, bin_dir, installation, phase, *, snapshot=False):
+    _, missing = installation
+    if missing:
+        raise UpdateError(f"{phase} missing installed command: {missing[0]}")
+    check_commands(bin_dir)
+    if _observe_installation(tool_dir, bin_dir) != installation:
+        raise UpdateError(f"{phase} installation changed during smoke verification; inspect before retry")
+    if snapshot:
+        check_snapshot(tool_dir, phase)
+        if _observe_installation(tool_dir, bin_dir) != installation:
+            raise UpdateError(f"{phase} installation changed during smoke verification; inspect before retry")
+
+
 def restore_previous(uv, tool_dir, bin_dir, previous_sha, observed, context):
-    if installed_origin(tool_dir, bin_dir) != observed:
+    if _observe_installation(tool_dir, bin_dir) != observed:
         raise UpdateError(f"{context}: installation changed; refusing recovery; inspect before retry")
     recovery = run(
         [uv, "tool", "install", "--force", "--no-cache", "--python", "3.12",
          f"git+{REPOSITORY}@{previous_sha}"],
         check=False,
     )
-    recovered = installed_origin(tool_dir, bin_dir)
+    installation = _observe_installation(tool_dir, bin_dir)
+    recovered, _ = installation
     if recovery.returncode or recovered != previous_sha:
         raise UpdateError(
             f"{context}: recovery did not confirm PREVIOUS_SHA (observed {recovered}); inspect before retry"
         )
     try:
-        check_commands(bin_dir)
+        _verify_smokes(tool_dir, bin_dir, installation, "recovered", snapshot=True)
     except (OSError, UpdateError) as error:
         raise UpdateError(
             f"{context}: recovery could not verify PREVIOUS_SHA: {error}; inspect before retry"
@@ -155,7 +181,8 @@ def main(argv):
     try:
         tool_dir = Path(run([uv, "tool", "dir"]).stdout.strip())
         bin_dir = Path(run([uv, "tool", "dir", "--bin"]).stdout.strip())
-        known_origin = installed_origin(tool_dir, bin_dir)
+        initial = _observe_installation(tool_dir, bin_dir)
+        known_origin, _ = initial
         if known_origin == "absent":
             raise UpdateError(
                 "installed tool and both commands are absent; cannot confirm PREVIOUS_SHA; "
@@ -165,7 +192,7 @@ def main(argv):
             raise UpdateError(
                 f"installed provenance is {known_origin}, not supplied PREVIOUS_SHA; no update attempted"
             )
-        check_commands(bin_dir)
+        _verify_smokes(tool_dir, bin_dir, initial, "previous")
         with tempfile.TemporaryDirectory(prefix="jirawarrior-tool-stage-") as temporary:
             staging = Path(temporary)
             staged_tools = staging / "tools"
@@ -182,12 +209,12 @@ def main(argv):
             run(
                 [uv, "tool", "install", "--python", "3.12", staged_spec], env=staged_env
             )
-            if installed_origin(staged_tools, staged_bin) != target_sha:
+            staged = _observe_installation(staged_tools, staged_bin)
+            if staged[0] != target_sha:
                 raise UpdateError("staged tool provenance did not match TARGET_SHA")
-            check_commands(staged_bin)
-            check_snapshot(staged_tools, "staged")
+            _verify_smokes(staged_tools, staged_bin, staged, "staged", snapshot=True)
             print("Staged synthetic snapshot --check passed (mock HTTP; no live Jira or state writes).")
-        if installed_origin(tool_dir, bin_dir) != previous_sha:
+        if _observe_installation(tool_dir, bin_dir) != initial:
             raise UpdateError("installed provenance changed during staging; no promotion attempted")
 
         result = run(
@@ -204,14 +231,14 @@ def main(argv):
             ],
             check=False,
         )
-        observed = installed_origin(tool_dir, bin_dir)
+        installation = _observe_installation(tool_dir, bin_dir)
+        observed, _ = installation
         if result.returncode == 0 and observed == target_sha:
             try:
-                check_commands(bin_dir)
-                check_snapshot(tool_dir, "installed")
+                _verify_smokes(tool_dir, bin_dir, installation, "installed", snapshot=True)
             except (OSError, UpdateError) as validation_error:
                 context = f"candidate verification failed: {validation_error}"
-                restore_previous(uv, tool_dir, bin_dir, previous_sha, observed, context)
+                restore_previous(uv, tool_dir, bin_dir, previous_sha, installation, context)
                 raise UpdateError(
                     f"{context}; restored and verified PREVIOUS_SHA"
                 ) from validation_error
@@ -232,10 +259,10 @@ def main(argv):
             )
         if observed == previous_sha:
             try:
-                check_commands(bin_dir)
-            except UpdateError as command_error:
-                restore_previous(uv, tool_dir, bin_dir, previous_sha, observed,
-                                 "previous SHA was unusable")
+                _verify_smokes(tool_dir, bin_dir, installation, "previous")
+            except (OSError, UpdateError) as command_error:
+                restore_previous(uv, tool_dir, bin_dir, previous_sha, installation,
+                                 f"previous SHA was unusable: {command_error}")
                 raise UpdateError(
                     "promotion failed; previous command was unusable, restored and verified PREVIOUS_SHA"
                 ) from command_error
@@ -243,7 +270,7 @@ def main(argv):
                 "promotion failed; confirmed the previous exact-SHA installation remains usable"
             )
 
-        restore_previous(uv, tool_dir, bin_dir, previous_sha, observed, "promotion failed")
+        restore_previous(uv, tool_dir, bin_dir, previous_sha, installation, "promotion failed")
         raise UpdateError(
             "promotion failed; recovered and verified the previous exact-SHA installation"
         )

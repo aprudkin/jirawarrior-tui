@@ -1,5 +1,8 @@
 """Overview history integration checks; synthetic Jira only."""
 import asyncio
+import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -164,6 +167,31 @@ class OverviewHistoryTests(OverviewCase):
         async with self.running() as (app, pilot):
             self.assertNotIn("Comment", self.visible(app))
             self.assertEqual(len(list(self.state_dir.glob("*.json"))), 2)
+
+    def test_fifo_history_refuses_refresh_without_overwriting(self):
+        # A blocking open would also block the event loop's own timeout.
+        subprocess.run([sys.executable, "-B", __file__, "OverviewHistoryTests._fifo_history"],
+                       check=True, timeout=15)
+
+    async def _fifo_history(self):
+        async with self.running():
+            path = next(self.state_dir.glob("*.json"))
+        path.unlink()
+        os.mkfifo(path)
+        async with self.running() as (app, pilot):
+            self.assertIn("Не удалось открыть локальное состояние", self.status(app))
+            self.assertIsNone(app.snapshot)
+        self.assertTrue(path.is_fifo())
+
+    async def test_dangling_history_link_is_not_a_missing_baseline(self):
+        async with self.running():
+            path = next(self.state_dir.glob("*.json"))
+        path.unlink()
+        path.symlink_to("missing.json")
+        async with self.running() as (app, pilot):
+            self.assertIn("Не удалось открыть локальное состояние", self.status(app))
+            self.assertIsNone(app.snapshot)
+        self.assertTrue(path.is_symlink())
 
     async def test_corruption_second_instance_and_save_failure(self):
         async with self.running() as (app, pilot):

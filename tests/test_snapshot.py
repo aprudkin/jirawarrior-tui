@@ -1,6 +1,7 @@
 """Snapshot validation and bounded comment reads, using deterministic HTTP gates."""
 
 import asyncio
+import json
 import time
 import unittest
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from jira_overview.session import ReviewSession
 class SnapshotTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.items = [issue(i, [{"id": 1}]) for i in range(1, 9)]
+        self.raw_search_json = None
         self.metadata = {"id": 1, "name": "Sprint 1", "state": "active"}
         self.sprint_reads = 0
         self.jira = Jira("https://jira.example.invalid", TOKEN)
@@ -32,6 +34,8 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                                         ("customfield_456", "gh-epic-label"),
                                         ("customfield_789", "gh-epic-link"))]
         elif path.endswith("/search"):
+            if self.raw_search_json is not None:
+                return httpx.Response(200, content=self.raw_search_json)
             data = {"issues": self.items, "startAt": 0, "total": len(self.items)}
         elif "/sprint/" in path:
             self.sprint_reads += 1
@@ -105,6 +109,36 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(saved.read_bytes(), before)
                     with self.assertRaises(OverviewError):
                         await self.jira._sprint_state("1")
+
+    async def test_duplicate_json_key_preserves_last_good_snapshot_and_history(self):
+        import tempfile
+        from pathlib import Path
+
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        state_dir = Path(temporary)
+        self.items = [issue(1)]
+        session = ReviewSession(self.jira, state_dir, 3600, lambda _: asyncio.sleep(0, True))
+        self.addAsyncCleanup(session.aclose)
+        await session.start()
+        task = session._refresh_task
+        assert task is not None
+        await task
+        accepted = session.view.snapshot
+        self.assertIsNotNone(accepted)
+        saved = next(state_dir.glob("*.json"))
+        before = saved.read_bytes()
+
+        # The second value is a valid page that would put a new issue into history.
+        page = {"issues": [issue(2)], "startAt": 0, "total": 1}
+        self.raw_search_json = b'{"issues":[],' + json.dumps(page).encode()[1:]
+        session.refresh()
+        task = session._refresh_task
+        assert task is not None
+        await task
+
+        self.assertIs(session.view.snapshot, accepted)
+        self.assertIn("некорректный JSON", session.view.refresh_error or "")
+        self.assertEqual(saved.read_bytes(), before)
 
     async def test_excessively_nested_response_is_a_safe_load_error(self):
         nested = httpx.Response(200, content=b"[" * 20_000 + b"]" * 20_000)

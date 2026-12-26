@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -40,6 +41,7 @@ class AttemptTests(unittest.TestCase):
         self.assertNotEqual(receipts[0]["attempt"], receipts[1]["attempt"])
         for receipt in receipts:
             self.assertEqual(receipt["outcome"], "PASS")
+            self.assertIsNone(receipt["reportedSkips"])
             directory = Path(receipt["directory"])
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
             self.assertEqual((directory / "stdout").read_text(), "synthetic output\n")
@@ -48,6 +50,60 @@ class AttemptTests(unittest.TestCase):
             self.assertNotEqual(repeated.returncode, 0)
             self.assertEqual((directory / "result.json").read_bytes(), original)
             self.assertEqual(self.call("verify", receipt["attempt"]).returncode, 0)
+
+    def test_visible_pass_after_result_file_fsync_failure_cannot_be_verified(self):
+        attempt = "fsync-error"
+        result_path = self.repo / ".git/check-attempts" / attempt / "result.json"
+        bootstrap = textwrap.dedent("""
+            import os
+            import runpy
+            import sys
+            from pathlib import Path
+
+            script, result_path, *args = sys.argv[1:]
+            original_fsync = os.fsync
+
+            def fsync(fd):
+                if Path(result_path).is_file():
+                    raise OSError("synthetic result file fsync failure")
+                original_fsync(fd)
+
+            os.fsync = fsync
+            sys.argv = [script, *args]
+            runpy.run_path(script, run_name="__main__")
+        """)
+        interrupted = subprocess.run(
+            [sys.executable, "-c", bootstrap, str(SCRIPT), str(result_path), "--repo", str(self.repo),
+             "run", "--label", "synthetic", "--attempt", attempt, "--", sys.executable, "-c", "pass"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertNotEqual(interrupted.returncode, 0)
+        self.assertIn("synthetic result file fsync failure", interrupted.stderr)
+        self.assertEqual(json.loads(result_path.read_text())["outcome"], "PASS")
+        denied = self.call("verify", attempt)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("receipt was not saved successfully", denied.stderr)
+
+    def test_large_logs_sum_skip_counts_from_both_files(self):
+        result = self.run_check(
+            "import sys\n"
+            "line = 'synthetic output ' * 16 + '\\n'\n"
+            "for _ in range(4096):\n"
+            "    sys.stdout.write(line)\n"
+            "    sys.stderr.write(line)\n"
+            "sys.stdout.write('# tests 10\\n# skipped 2\\nskipped=')\n"
+            "sys.stderr.write('11\\nRan 10 tests in 0.1s\\n\\nOK (skipped=3)')\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["reportedSkips"], 5)
+        saved = json.loads((Path(receipt["directory"]) / "result.json").read_text())
+        self.assertEqual(saved["reportedSkips"], 5)
+
+    def test_summary_without_skip_count_reports_zero(self):
+        result = self.run_check("print('Ran 1 test in 0.1s')")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["reportedSkips"], 0)
 
     def test_fail_timeout_and_interruption_never_become_pass_on_retry(self):
         failed = self.run_check("raise SystemExit(7)")

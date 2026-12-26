@@ -33,6 +33,8 @@ class SprintFixture:
         self.apply = True
         self.drop = False
         self.fail_verify = False
+        self.preflight_issue_json: bytes | None = None
+        self.readback_issue_json: bytes | None = None
         self.retry_after = "60"
         self.location = "https://unrelated.example/secret"
 
@@ -50,6 +52,11 @@ class SprintFixture:
                 return httpx.Response(503, text="secret body")
             issue = issues[iid]
             requested = request.url.params["fields"].split(",")
+            if iid == "10001":
+                raw = (self.readback_issue_json if requested == ["customfield_123"]
+                       else self.preflight_issue_json)
+                if raw is not None:
+                    return httpx.Response(200, content=raw)
             return httpx.Response(200, json={**issue, "fields": {
                 field: issue["fields"][field] for field in requested if field in issue["fields"]
             }})
@@ -148,6 +155,14 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
                     await self.jira.add_to_sprint(self.shown, self.target, "key:me")
         self.assertEqual(self.fixture.posts, [])
 
+    async def test_duplicate_json_key_in_preflight_blocks_post(self):
+        # A last-key-wins decoder would accept the displayed issue ID and write.
+        self.fixture.preflight_issue_json = (
+            b'{"id":"99999",' + json.dumps(self.fixture.issue).encode()[1:])
+        with self.assertRaises(OverviewError):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.assertEqual(self.fixture.posts, [])
+
     async def test_account_changed_is_not_masked_by_changed_assignee(self):
         self.fixture.user = "other"
         self.fixture.issue["fields"]["assignee"] = {"key": "other"}
@@ -214,6 +229,27 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
         self.assertEqual(len(self.fixture.posts), 1)
 
+    async def test_duplicate_json_key_in_readback_cannot_confirm_membership(self):
+        other = copy.deepcopy(self.fixture.issue)
+        other.update(id="10002", key="ABC-2")
+        self.fixture.other_issues["10002"] = other
+        second = replace(self.shown, id="10002", key="ABC-2")
+        self.fixture.post_status = 202
+        self.fixture.readback_issue_json = (
+            b'{"id":"10001","fields":{"customfield_123":null,"customfield_123":[{"id":7}]}}'
+        )
+
+        with self.assertRaisesRegex(OverviewError, "неизвестен"):
+            await self.jira.add_to_sprint(self.shown, self.target, "key:me")
+        self.assertEqual(len(self.fixture.posts), 1)
+        with self.assertRaisesRegex(OverviewError, "предыдущего"):
+            await self.jira.add_to_sprint(second, self.target, "key:me")
+        self.assertEqual(len(self.fixture.posts), 1)
+
+        self.fixture.readback_issue_json = None
+        self.assertTrue(await self.jira.add_to_sprint(second, self.target, "key:me"))
+        self.assertEqual(len(self.fixture.posts), 2)
+
     async def test_failed_verification_is_unknown_and_next_action_reads_before_post(self):
         self.fixture.fail_verify = True
         with self.assertRaisesRegex(OverviewError, "неизвестен"):
@@ -234,11 +270,12 @@ class SprintApiTests(unittest.IsolatedAsyncioTestCase):
                 for secret in ("secret", "http", "unrelated"):
                     self.assertNotIn(secret, str(raised.exception))
                 self.assertFalse(any("unrelated" in path for _, path, _ in self.fixture.calls))
-        # The 503 may have been issued after the server accepted the request.
-        self.fixture.issue["fields"]["customfield_123"] = [{"id": 7}]
-        self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
-        self.assertEqual(len(self.fixture.posts), before + 1)
-        self.fixture.issue["fields"]["customfield_123"] = None
+                if code in (302, 503):
+                    # Either response can follow a committed write.
+                    self.fixture.issue["fields"]["customfield_123"] = [{"id": 7}]
+                    self.assertFalse(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
+                    self.assertEqual(len(self.fixture.posts), before + 1)
+                    self.fixture.issue["fields"]["customfield_123"] = None
         self.fixture.apply = True
         self.fixture.post_status = 204
         self.assertTrue(await self.jira.add_to_sprint(self.shown, self.target, "key:me"))
