@@ -42,8 +42,9 @@ Keep code compatible with Python 3.11+; development uses 3.12. `pyproject.toml` 
 ## Testing & QA
 
 - Run the affected module with `uv run --frozen python -B scripts/verify.py profile session` (replace `session` with the suffix of `tests/test_*.py`). Use `unittest` or `IsolatedAsyncioTestCase`; reuse `support/items.py` for pure plans, `support/jira.py` for loopback HTTP, and `support/overview.py` for Textual Pilot, temporary state and intercepted browser calls. No live Jira or browser in automated tests.
-- `uv run --frozen python -B scripts/verify.py fast` runs the pre-commit/CI subset. Before advancing `main`, the integrator runs `uv run --frozen python -B scripts/verify.py full` on the exact clean outgoing commit (macOS, `lsof`, `ps`, Go Task). The gate requires its current passing receipt; neither `fast` nor `--check` substitutes for it.
-- Use the same effective Git environment for `full`, the local fast-forward of `main` and the push to `main`. If it changes, rerun `full` before proceeding. When working remotely, prefer a single SSH session for all three steps.
+- `uv run --frozen python -B scripts/verify.py fast` runs the pre-commit/CI subset. Before advancing `main`, the integrator runs `uv run --frozen python -B scripts/verify.py full` on the exact clean outgoing commit (macOS, `lsof`, `ps`, Go Task). Neither `fast` nor `--check` substitutes for `full`.
+- Follow the sequence in [Разработка и проверки](README.md#разработка-и-проверки). Before the local fast-forward of `main`, run `uv run --frozen python -B scripts/verify.py verify-full "$attempt_id"` with the ID printed by the most recently started `full` attempt. Proceed only if it verifies a PASS for that attempt on the same clean SHA, worktree and environment. This checks the receipt without rerunning tests.
+- Keep the same effective Git environment through the fast-forward and push to `main`. If it changes, rerun `full` before proceeding. If pushing from another worktree, run both `full` and `verify-full` there, even for the same SHA. When working remotely, prefer a single SSH session for the entire sequence.
 
 ## Updating `jw` on the MacBook
 
